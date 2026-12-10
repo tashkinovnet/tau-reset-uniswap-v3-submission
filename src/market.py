@@ -1,0 +1,109 @@
+"""Чтение снимков и сверка восстановленной цены с контрактом."""
+
+import csv
+import gzip
+import json
+import sys
+from dataclasses import dataclass
+from math import sqrt
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from fetch import FIRST, LAST, STEP
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = ROOT / "vendor/fractal-defi-5a28120.zip"
+sys.path.insert(0, str(UPSTREAM))
+CFG = json.loads((ROOT / "protocol.json").read_text())
+OUT = ROOT / "results"
+Q96 = 2**96
+
+
+def ints(name):
+    with gzip.open(ROOT / "data" / name, "rt") as stream:
+        return [{k: int(v) for k, v in row.items()} for row in csv.DictReader(stream)]
+
+
+@dataclass
+class Bar:
+    block: int
+    time: pd.Timestamp
+    price: float
+    tick: int
+    reserve_usdc: float
+    reserve_weth: float
+    supply: int
+    path: np.ndarray  # корни цены, начиная с предыдущего снимка
+    pool_liq: int
+
+
+def fee_units(path, lo, hi):
+    """Комиссия на единицу L только за часть сделки внутри диапазона."""
+    clipped = np.clip(path, sqrt(lo), sqrt(hi))
+    delta = np.diff(clipped)
+    multiplier = CFG["swap_fee"] / (1 - CFG["swap_fee"])
+    usdc = multiplier * delta.clip(min=0).sum()
+    weth = multiplier * np.diff(1 / clipped).clip(min=0).sum()
+    return usdc, weth
+
+
+def load():
+    snapshots = ints("ethereum.csv.gz")
+    swaps = ints("swaps.csv.gz")
+    assert [r["block"] for r in snapshots] == list(range(FIRST, LAST + 1, STEP))
+    keys = [(s["block"], s["log_index"]) for s in swaps]
+    assert keys == sorted(set(keys)) and FIRST < keys[0][0] <= keys[-1][0] <= LAST
+    ix = 0
+    bars = []
+    errors = [0.0, 0.0]
+    totals = [0.0, 0.0]
+    prev = snapshots[0]
+    for r in snapshots:
+        assert (
+            r["protocol"] == 0
+            and min(r["supply"], r["reserve0"], r["reserve1"], r["liquidity"]) > 0
+        )
+        path = [prev["sqrtPriceX96"]]
+        while ix < len(swaps) and swaps[ix]["block"] <= r["block"]:
+            s = swaps[ix]
+            assert s["amount0"] * s["amount1"] <= 0
+            path.append(s["sqrtPriceX96"])
+            ix += 1
+        assert path[-1] == r["sqrtPriceX96"], f"swap path mismatch: {r['block']}"
+        # Цена контракта выражена в wei WETH за миллионную долю USDC.
+        sq = 1e6 * Q96 / np.array(path, dtype=float)
+        bar = Bar(
+            r["block"],
+            pd.Timestamp(r["unixtime"], unit="s", tz="UTC"),
+            sq[-1] ** 2,
+            r["tick"],
+            r["reserve0"] / 1e6,
+            r["reserve1"] / 1e18,
+            r["supply"],
+            sq,
+            r["liquidity"],
+        )
+        assert not bars or bar.time > bars[-1].time
+        bars.append(bar)
+        estimated = fee_units(sq, 0, float("inf"))
+        # Единице L в целых токенах соответствуют 10^12 единиц контракта. Счётчики имеют формат Q128.
+        for j, scale in enumerate((1e6, 1e-6)):
+            exact = ((r[f"fg{j}"] - prev[f"fg{j}"]) % 2**256) * scale / 2**128
+            errors[j] += abs(estimated[j] - exact)
+            totals[j] += exact
+        prev = r
+    audit = dict(
+        blocks=len(bars),
+        swaps=ix,
+        start=str(bars[0].time),
+        end=str(bars[-1].time),
+        absolute_relative_error_usdc=errors[0] / totals[0],
+        absolute_relative_error_weth=errors[1] / totals[1],
+        max_gap_seconds=max(
+            (b.time - a.time).total_seconds() for a, b in zip(bars, bars[1:])
+        ),
+    )
+    assert ix == len(swaps) and max(errors[i] / totals[i] for i in (0, 1)) < 0.01, audit
+    return bars, audit
