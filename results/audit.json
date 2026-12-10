@@ -1,0 +1,29 @@
+{
+  "blocks": 2161,
+  "swaps": 50968,
+  "start": "2025-01-11 08:19:11+00:00",
+  "end": "2025-04-11 20:10:23+00:00",
+  "absolute_relative_error_usdc": 8.453028189736797e-09,
+  "absolute_relative_error_weth": 2.979595620499263e-14,
+  "max_gap_seconds": 3744.0,
+  "train_end": "2025-02-25 14:40:47+00:00",
+  "train_n": 1081,
+  "test_n": 1081,
+  "test_start_price": 2397.4407418825076,
+  "test_end_price": 1566.51963788092,
+  "chosen_tau": 15,
+  "chosen_reserve": 0.1,
+  "source": {
+    "observations": 745,
+    "start": "2025-01-11 00:00:00+00:00",
+    "end": "2025-02-11 00:00:00+00:00",
+    "archived_final": 928788.4156277447,
+    "rerun_final": 928788.4156277447,
+    "capital": 1000000,
+    "tau": 90
+  },
+  "data_sha256": {
+    "ethereum.csv.gz": "4c8d7196c70aa795c06df5a2bf248f5244d8e4ae5270127404b35eb843c09f9d",
+    "swaps.csv.gz": "816a3f70d1821977df6dcac9f1d3f30a797b92bc4992e3f95a0fdd2396245453"
+  }
+}
