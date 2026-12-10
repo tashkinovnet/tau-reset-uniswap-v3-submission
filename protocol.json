@@ -1,0 +1,26 @@
+{
+  "initial_usdc": 100000,
+  "train_last_block": 21924000,
+  "tau_candidates": [
+    4,
+    8,
+    15,
+    30,
+    90
+  ],
+  "reserve_fractions": [
+    0.0,
+    0.05,
+    0.1,
+    0.2
+  ],
+  "claim_usdc": 15000,
+  "min_coverage": 0.6666666666666666,
+  "gas_mint_usdc": 12,
+  "gas_close_usdc": 8,
+  "swap_fee": 0.003,
+  "slippage": 0.0005,
+  "tick_spacing": 60,
+  "decision_every_blocks": 300,
+  "min_train_down_signals": 3
+}
