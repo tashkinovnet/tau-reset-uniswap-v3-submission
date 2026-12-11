@@ -1,28 +1,42 @@
 \documentclass[11pt,a4paper]{article}
-\usepackage[left=21mm,right=21mm,top=23mm,bottom=22mm,headheight=16pt]{geometry}
-\usepackage{fontspec,polyglossia,amsmath,booktabs,graphicx,fancyhdr}
+\usepackage[margin=19mm,top=19mm,bottom=20mm]{geometry}
+\usepackage{fontspec,polyglossia,amsmath,booktabs,graphicx,multicol,caption,titlesec}
 \setdefaultlanguage{russian}
 \setmainfont{Libertinus Serif}
-\setmonofont{DejaVu Sans Mono}
+\setmonofont[Scale=MatchLowercase]{DejaVu Sans Mono}
 \newfontfamily\cyrillicfont{Libertinus Serif}
-\usepackage[table]{xcolor}
-\definecolor{navy}{HTML}{162D46}\definecolor{sea}{HTML}{006D64}
-\definecolor{pale}{HTML}{E4F3EF}\definecolor{grey}{HTML}{43576A}
-\usepackage[colorlinks=true,urlcolor=sea,pdftitle={Выбор диапазона и резерва USDC в Uniswap V3}]{hyperref}
-\pagestyle{fancy}\fancyhf{}
-\fancyhead[L]{\small\color{grey}Введение в блокчейн и DeFi \quad / \quad Экзаменационный проект}
-\fancyhead[R]{\small\color{sea}Uniswap V3}
-\fancyfoot[L]{\small\color{grey}WETH / USDC \quad Ethereum \quad исторические данные 2025 г.}
-\fancyfoot[R]{\small\thepage\enspace / \enspace 5}
-\renewcommand{\headrulewidth}{0.3pt}
-\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
-\linespread{1.065}\raggedbottom\color{navy}
-\DeclareMathSizes{22}{20.74}{14.4}{12}
-\newcommand{\topic}[1]{{\color{navy}\fontsize{22}{25}\selectfont\bfseries #1\par}\vspace{3pt}}
-\newcommand{\sub}[1]{\par\vspace{5pt}{\large\bfseries\color{sea}#1\par}\nopagebreak}
-\newcommand{\note}[1]{\par{\small\color{grey}#1\par}}
-\newcommand{\fig}[1]{\par\noindent\includegraphics[width=\linewidth]{../results/#1.pdf}\par}
-\renewcommand{\arraystretch}{1.14}
+\usepackage{xcolor}
+\definecolor{linkink}{HTML}{20465E}
+\usepackage[colorlinks=true,urlcolor=linkink,linkcolor=linkink,
+  pdftitle={Выбор диапазона и резерва USDC в стратегии τ-reset для Uniswap V3},
+  pdfauthor={Ташкинов Данил и Имамов Владислав}]{hyperref}
+
+\renewcommand{\thesection}{\Roman{section}}
+\renewcommand{\thesubsection}{\Alph{subsection}}
+\titleformat{\section}{\normalfont\centering\scshape}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalfont\itshape}{\thesubsection.}{0.45em}{}
+\titlespacing*{\section}{0pt}{9pt plus 2pt}{5pt}
+\titlespacing*{\subsection}{0pt}{7pt plus 2pt}{3pt}
+\setcounter{secnumdepth}{2}
+\setlength{\columnsep}{7mm}
+\setlength{\multicolsep}{5pt}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{1.4em}
+\setlength{\abovedisplayskip}{7pt plus 2pt minus 2pt}
+\setlength{\belowdisplayskip}{7pt plus 2pt minus 2pt}
+\raggedbottom
+\renewcommand{\arraystretch}{1.15}
+\captionsetup{hypcap=false,font=small,labelfont=bf,labelsep=period,skip=5pt}
+\captionsetup[table]{position=top,skip=5pt}
+\newcommand{\paperfigure}[2]{%
+  \par\addvspace{8pt}
+  \noindent\begin{minipage}{\linewidth}
+    \centering\includegraphics[width=\linewidth]{../results/#1.pdf}
+    \captionof{figure}{#2}
+  \end{minipage}\par
+}
+
 \input{../results/generated_metrics.tex}
 \input{../results/generated_effects.tex}
 \input{../results/generated_management.tex}
@@ -31,119 +45,179 @@
 \input{../results/generated_coverage.tex}
 \input{../results/generated_calibration.tex}
 \begin{document}
-\topic{Выбор диапазона и резерва USDC\\в стратегии $\tau$-reset для Uniswap V3}
-{\large\color{sea}WETH/USDC в Ethereum. Тема курса Tau-Reset Liquidity Management\par}
-\sub{За что получает доход поставщик ликвидности}
+\begin{center}
+{\fontsize{25}{28}\selectfont
+Выбор диапазона и резерва USDC\\
+в стратегии τ-reset для Uniswap V3\par}
+\vspace{9pt}
+{\large Ташкинов Данил и Имамов Владислав\par}
+\vspace{3pt}
+{\normalsize Moscow State University\par}
+\vspace{3pt}
+{\small Введение в блокчейн и распределённые финансы I\par}
+\end{center}
+\vspace{4pt}
+\begin{multicols}{2}
+\noindent\textbf{\textit{Аннотация.}}
+Изучаем управление концентрированной ликвидностью в пуле WETH/USDC на двух исторических периодах. Сравниваем две процедуры выбора ширины, моделируем резерв USDC для срочного выкупа и проверяем отмену перестройки при возврате цены. При базовом сроке исполнения перестройки повышали чистый результат относительно пассивного V3 той же ширины. При увеличении задержки менялось ранжирование ширин. На первом отрезке резерв \(\Reserve\%\) повысил среднее покрытие разовой заявки до \(\CoverTarget\%\).
+
+\smallskip
+\noindent\textbf{\textit{Ключевые слова.}} Uniswap V3, τ-reset, концентрированная ликвидность, резерв USDC, задержка исполнения.
+
+\section{Введение}
+
 Поставщик ликвидности (LP) получает часть комиссий трейдеров за обмены, попавшие в его диапазон. Чем уже диапазон, тем больше ликвидности можно разместить на единицу капитала возле текущей цены. Когда цена покидает диапазон, позиция прекращает получать комиссии. При снижении цены она сначала набирает WETH, а ниже нижней границы весь её основной капитал выражен в WETH. Перенос диапазона снова делает позицию активной и требует газа и обменов [1--3].
 
 На истории WETH/USDC сравниваем две процедуры выбора ширины и оцениваем, сколько стоит держать часть капитала для срочной выплаты. Проект о токенизации футболистов задаёт сценарий разового выкупа. Рыночные данные относятся к WETH/USDC. Проверяем также модификацию, которая отменяет перенос диапазона, если цена вернулась к моменту исполнения.
 
-\sub{Гипотезы}
-Узкие диапазоны должны повышать начисления внутри диапазона и требовать больше перестроек. Запас USDC сокращает риск падения WETH и уменьшает участие в его росте. Эффект ширины может превышать эффект резерва. Повторная проверка цены перед исполнением может сократить число обменов, если цена успела вернуться. Проверяем каждое предположение через сопоставимые портфели и расчётные расходы.
+\subsection{Гипотезы}
+Узкие диапазоны могут повышать начисления внутри диапазона и требовать больше перестроек. Запас USDC сокращает риск падения WETH и уменьшает участие в его росте. Эффект ширины может превышать эффект резерва. Повторная проверка цены перед исполнением может сократить число обменов, если цена успела вернуться. Проверяем каждое предположение через сопоставимые портфели и расчётные расходы.
 
-\sub{Результат на исходном тесте}
-При одинаковом резерве \(\Reserve\%\) смена ширины с \(\TauB\) на \(\TauA\) улучшила PnL на \(\TauGap\) USDC. При \(\tau=\TauB\) добавление резерва \(\Reserve\%\) улучшило PnL на \(\ResGap\) USDC и сократило комиссионные начисления на \(\FeeGap\) USDC. За этот период WETH снизился с \(\StartPrice\) до \(\EndPrice\) USDC. Меньшая доля WETH сократила потери в этой выборке.
+\end{multicols}
+\paperfigure{range}{Цена WETH, границы позиции и исполненные перестройки при \(\tau=\TauB\). Даты в UTC. Сигнал фиксируется на предыдущем снимке.}
+\begin{multicols}{2}
+\noindent\textit{Первый тест.}\enspace При одинаковом резерве \(\Reserve\%\) смена ширины с \(\TauB\) на \(\TauA\) улучшила PnL на \(\TauGap\) USDC. При \(\tau=\TauB\) добавление резерва \(\Reserve\%\) улучшило PnL на \(\ResGap\) USDC и сократило комиссионные начисления на \(\FeeGap\) USDC. За этот период WETH снизился с \(\StartPrice\) до \(\EndPrice\) USDC. Меньшая доля WETH сократила потери в этой выборке.
+\end{multicols}
+\clearpage
+\begin{multicols}{2}
+\section{Модель стратегии}
+\subsection{Котировка, тики и сигнал}
 
-\fig{range}
-\note{Рис. 1. Цена, текущий диапазон и исполненные перестройки при \(\tau=\TauB\). Даты в UTC. Сигнал фиксируется на предыдущем снимке.}
-\newpage
-\topic{Модель цены, позиции и комиссии}
-\sub{Котировка и границы}
 В контракте USDC (6 знаков) занимает слот token0, WETH (18) занимает token1. Если \(q\) обозначает \texttt{sqrtPriceX96}, то цена WETH в USDC равна \(P=10^{12}(2^{96}/q)^2\). На тике \(i\) она равна \(10^{12}/1{,}0001^i\), поэтому больший тик соответствует меньшей цене. Округляем текущий тик до ближайшего кратного 60 и обозначаем его \(j\). Контрактные границы равны \(j\pm60\tau\). Нижнюю цену \(a\) задаёт больший тик, верхнюю \(b\) — меньший. Признак активности считаем по контрактному полуинтервалу \([i_{\min},i_{\max})\) и \texttt{slot0.tick}. На точной границе текущее значение тика зависит от направления перехода [2,3].
 
 На каждом снимке через \(\StepBlocks\) блоков проверяем строгое \(P<a\) или \(P>b\). Сигнал в момент \(t\) создаёт поручение на \(t+d\), где \(d=1\) в основном тесте и \(d\in\{1,2,3\}\) в проверке чувствительности. До исполнения старая позиция получает комиссии, одновременно ожидает одно поручение. Новый диапазон строим по цене и тику на снимке исполнения. Вариант с проверкой отменяет поручение при \(a\le P\le b\). Поручение за пределами теста остаётся незавершённым.
 
-\sub{Остатки и комиссии}
-Пусть \(s(P)=\min(\sqrt b,\max(\sqrt a,\sqrt P))\) и \(L\) — ликвидность в единицах целых токенов. Контрактная ликвидность равна \(10^{12}L\). Остатки WETH \(x\) и USDC \(y\) таковы [2,3]:
-\[
-x=L(1/s(P)-1/\sqrt b),\qquad y=L(s(P)-\sqrt a).
-\]
+\subsection{Остатки и комиссионные начисления}
+
+Пусть \(s(P)=\min(\sqrt b,\max(\sqrt a,\sqrt P))\) и \(L\) — ликвидность в единицах целых токенов. Контрактная ликвидность равна \(10^{12}L\). Остатки WETH \(x\) и USDC \(y\) определяются формулами [2,3].
+\begin{equation}
+\begin{aligned}
+ x &= L(1/s(P)-1/\sqrt b),\\
+ y &= L(s(P)-\sqrt a).
+\end{aligned}
+\end{equation}
 При открытии \(L\) определяется меньшим из доступных остатков, делённых на соответствующее количество токена на единицу \(L\). Для каждого обмена используем ограниченные диапазоном значения \(s_0,s_1\) до и после сделки. При ставке \(f=0{,}003\)
-\[
-F_{\rm USDC}=L\frac{f}{1-f}[s_1-s_0]_+,\qquad
-F_{\rm WETH}=L\frac{f}{1-f}[1/s_1-1/s_0]_+ .
-\]
+\begin{equation}
+\begin{aligned}
+F_{\rm USDC} &= \frac{Lf}{1-f}[s_1-s_0]_+,\\
+F_{\rm WETH} &= \frac{Lf}{1-f}[1/s_1-1/s_0]_+.
+\end{aligned}
+\end{equation}
 Здесь \([z]_+=\max(z,0)\). При росте цены входом служит USDC, при падении WETH. Разность после умножения на \(L\) измеряет чистый вход за часть сделки в диапазоне. Делим на \(1-f\) и умножаем на \(f\), чтобы перейти от чистого входа к комиссии. До сбора начисления остаются в исходных токенах. Используем историческую траекторию как данность для малого LP.
 
-\sub{Резерв и обязательство}
+\subsection{Резерв и обязательство}
+
 Из начальных \(C=100\,000\) USDC оставляем \(rC\) вне позиции. Сумма фиксирована с момента входа. На заданном снимке свободные USDC до операций обозначим \(A\). Покрытие разовой заявки \(D\) равно \(\min(1,A/D)\), дефицит равен \([D-A]_+\). Целевой резерв \(r_{\min}=\alpha D/C\) при \(\alpha=2/3\), \(D=15\,000\) составляет \(\Reserve\%\). Для полной выплаты из резерва нужен \(D/C=\FullReserve\%\). Каждую заявку проверяем независимо, без списания средств.
-\newpage
-\topic{Данные и правила калибровки}
-\sub{Источники и проверка}
+
+\section{Протокол бэктеста}
+
+Стартовые \(100\,000\) USDC одинаковы во всех сравнениях. Покупка WETH учитывает 0,30\% комиссии и 0,05\% проскальзывания. Газ за открытие V3/V2 составляет 12 USDC, закрытие V3 со сбором комиссий стоит 8 USDC, вход в хранение стоит 3 USDC. При перестройке WETH конвертируется в USDC, затем часть USDC обменивается обратно. Накопленные комиссии V2 остаются в стоимости доли пула. Итоговый капитал оцениваем по цене V3. Фиксированный газ сохраняется при изменении резерва.
+
+В \texttt{fractal-defi} ведём позицию V3 [5]. У проекта собственный цикл сигналов и расчёт комиссий по частям сделок. Отдельно воспроизвели исходный \texttt{TauResetStrategy} на 745 наблюдениях (928\,788,42 из 1\,000\,000 USDC). Режим с \(\tau=90\) в результатах репозитория переносит ширину примера на общий протокол. Парные V3 имеют одинаковые тики, остатки, резерв и расходы на вход. Hold повторяет целевую смесь своей ширины до издержек. V2 следует резервам отдельного пула. Финансирование деривативов отсутствует. Конечный капитал оцениваем по рынку без закрытия. Рыночные режимы определяем после каждого полного 14-дневного окна по доходности WETH с порогом \(\pm5\%\).
+\end{multicols}
+\clearpage
+\begin{multicols}{2}
+\section{Данные и калибровка}
+
+\subsection{Источники и проверка}
 Первичная выборка с 11 января по 11 апреля 2025 года содержит 2\,161 снимок состояния пулов V3 и V2 и 50\,968 событий Swap. Цена V3 и данные V2 взяты из архивных RPC Ethereum [4]. Сортируем логи по блоку и индексу, проверяем уникальность и совпадение восстановленной цены со снимком. Полнодиапазонные начисления на единицу ликвидности сверены с \texttt{feeGrowthGlobal} для обоих токенов. Эта проверка касается полного диапазона. Для концентрированной позиции точность зависит среди прочего от допущения о размере LP.
 \ifnum\HasValidation=1
 Дополнительная выборка с 11 апреля по 11 июля 2025 года начинается на последнем снимке исходной истории и содержит \(\ValBars\) снимок и \(\ValSwaps\) сделок. Ширины, полученные при первоначальной калибровке, сохранили. Парные сравнения и расширенную проверку задержек добавили после просмотра этой истории. Оба набора включены в репозиторий.
 \fi
 
-\sub{Выбор ширины на раннем отрезке}
+\subsection{Выбор ширины на раннем отрезке}
 Первые 1\,080 интервалов до снимка 25 февраля отданы калибровке. Мы начинаем общий тест на этом снимке с нового капитала и проверяем ещё 1\,080 интервалов. Калибровка проводится при \(r=0\). Правило \(A\) максимизирует чистый PnL. Правило \(B\) максимизирует его среди ширин с тремя и более выходами вниз. Порог \(B\) нужен для разбора стрессовых эпизодов. На калибровке его цена составила \(\TrainGap\) USDC. Тестовые сравнения новых правил на исходном периоде имеют исследовательский характер.
 
-{\small\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
+\subsection{Метрики}
+PnL равен \(V_T-C\), где \(V_t\) включает остатки, позицию и накопленные комиссии после расходов. Максимальная просадка равна \(\max_t(1-V_t/\max_{u\le t}V_u)\), с начальным капиталом как первым пиком. Классический пассивный IL сравнивает основную сумму с хранением исходных токенов, исключая комиссии и расходы. Смена активной ширины с 15 на 30 улучшила исходный PnL на \(\TauGap\) USDC при том же резерве. Вычитание результата пассивной позиции той же ширины отделяет эффект перестроек в этом историческом сравнении.
+
+\end{multicols}
+\medskip
+\noindent\begin{minipage}{\textwidth}
+\captionof{table}{Калибровка на ранней части исходной выборки. Суммы в USDC. Правило \(A\) выбрало \(\TauA\), правило \(B\) выбрало \(\TauB\).}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
 \toprule $\tau$ & Выходы вниз & Перестройки & Комиссии LP & Расходы & PnL \\
 \midrule
 \CalibrationRows
 \bottomrule
-\end{tabular*}}
-\note{Табл. 1. Калибровка на ранней части исходной выборки. Суммы в USDC. Правило \(A\) выбрало \(\TauA\), правило \(B\) выбрало \(\TauB\).}
-
-\sub{Расходы, сравнения и реализация}
-Стартовые \(100\,000\) USDC одинаковы во всех сравнениях. Покупка WETH учитывает 0,30\% комиссии и 0,05\% проскальзывания. Газ за открытие V3/V2 составляет 12 USDC, закрытие V3 со сбором комиссий стоит 8 USDC, вход в хранение стоит 3 USDC. При перестройке WETH конвертируется в USDC, затем часть USDC обменивается обратно. Накопленные комиссии V2 остаются в стоимости доли пула. Итоговый капитал оцениваем по цене V3. Фиксированный газ сохраняется при изменении резерва.
-
-В \texttt{fractal-defi} ведём позицию V3 [5]. У проекта собственный цикл сигналов и расчёт комиссий по частям сделок. Отдельно воспроизвели исходный \texttt{TauResetStrategy} на 745 наблюдениях (928\,788,42 из 1\,000\,000 USDC). Режим с \(\tau=90\) в результатах репозитория переносит ширину примера на общий протокол. Парные V3 имеют одинаковые тики, остатки, резерв и расходы на вход. Hold повторяет целевую смесь своей ширины до издержек. V2 следует резервам отдельного пула. Финансирование деривативов отсутствует. Конечный капитал оцениваем по рынку без закрытия. Рыночные режимы определяем после каждого полного 14-дневного окна по доходности WETH с порогом \(\pm5\%\).
-\newpage
-\topic{Что дали перестройки}
-\fig{matched_equity}
-\note{Рис. 2. Те же ширины и резерв \(\Reserve\%\) в парных сравнениях. Даты в UTC.}
-{\small\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
-\toprule Период & $\tau$ & Пассивный & Активный & $\Delta$PnL & $\Delta$MDD & $\Delta$Fees & $\Delta$Costs \\
+\end{tabular*}
+\end{minipage}
+\paperfigure{matched_equity}{Капитал активных и пассивных портфелей V3 при резерве \(\Reserve\%\) на двух тестовых периодах. Даты в UTC.}
+\clearpage
+\section{Результаты парного сравнения}
+\medskip
+\noindent\begin{minipage}{\textwidth}
+\captionof{table}{Активный и пассивный V3 при резерве \(\Reserve\%\). Разности считаются как активный минус пассивный. PnL, комиссии и расходы в USDC. MDD в процентных пунктах.}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule Период & $\tau$ & Пассивный & Активный & $\Delta$PnL & $\Delta$MDD & $\Delta$Комиссии & $\Delta$Расходы \\
 \midrule
 \ManagementRows
 \bottomrule
-\end{tabular*}}
+\end{tabular*}
+\end{minipage}
 
-{\small\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\medskip
+\noindent\begin{minipage}{\textwidth}
+\captionof{table}{Чистый PnL Buy \& Hold и Uniswap V2 при резерве \(\Reserve\%\), USDC. Архивный пример \(\tau=90\) и перенос его ширины на общий период приведены в репозитории.}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
 \toprule Период & $\tau$ & Buy \& Hold & Uniswap V2 \\
 \midrule
 \BenchmarksRows
 \bottomrule
-\end{tabular*}}
-\note{Табл. 2. PnL, LP-комиссии и затраты в USDC. Знак разностей задан как активный минус пассивный. MDD выражена в процентных пунктах. В обеих частях резерв \(\Reserve\%\). Архивный пример \(\tau=90\) и его перенос на общую историю приведены в репозитории.}
+\end{tabular*}
+\end{minipage}
+\begin{multicols}{2}
 
-Перестройки вернули позицию в диапазон и увеличили комиссионные начисления и расходы. На первом периоде активный вариант вышел из убыточной концентрации в WETH и снизил максимальную просадку. На втором активный вариант восстанавливал вложение в WETH. Это способствовало росту капитала и увеличило чувствительность к откатам. Пассивная позиция выше верхней границы держит основную сумму в USDC. Hold продолжает держать исходный WETH и выиграл на росте.
+Перестройки вернули позициюв диапазон и увеличили комиссионные начисления и расходы. На первом периоде активный вариант вышел из убыточной концентрации в WETH и снизил максимальную просадку. На втором активный вариант восстанавливал вложение в WETH. Это способствовало росту капитала и увеличило чувствительность к откатам. Пассивная позиция выше верхней границы держит основную сумму в USDC. Hold продолжает держать исходный WETH и выиграл на росте.
 
-\sub{Метрики и эффекты}
-PnL равен \(V_T-C\), где \(V_t\) включает остатки, позицию и накопленные комиссии после расходов. Максимальная просадка равна \(\max_t(1-V_t/\max_{u\le t}V_u)\), с начальным капиталом как первым пиком. Классический пассивный IL сравнивает основную сумму с хранением исходных токенов, исключая комиссии и расходы. Смена активной ширины с 15 на 30 улучшила исходный PnL на \(\TauGap\) USDC при том же резерве. Вычитание результата пассивной позиции той же ширины отделяет эффект перестроек в этом историческом сравнении.
-\newpage
-\topic{Задержка исполнения и резерв}
-\sub{Чувствительность перестроек}
+\end{multicols}
+\paperfigure{management_pnl}{Разность чистого PnL между активной и пассивной позициями одинаковой ширины при резерве \(\Reserve\%\).}
+\clearpage
+\section{Задержка исполнения и покрытие заявки}
+\paperfigure{execution_delays}{Чистый PnL при резерве \(\Reserve\%\). Цвет обозначает ширину, штриховая линия — повторную проверку цены.}
+\begin{multicols}{2}
+\subsection{Чувствительность перестроек}
+
 \ifnum\HasValidation=1
 Во втором периоде при \(\tau=\TauA\) и резерве \(\Reserve\%\) переход от \(\StepBlocks\) к \(\DelayMiddle\) блокам изменил PnL на \(\DelayWideDelta\) USDC. Число перестроек выросло с \(\DelayWideShortResets\) до \(\DelayWideMiddleResets\). После общего сигнала 9 мая цена исполнения снизилась с \(\DelayExeShort\) до \(\DelayExeMiddle\) USDC. Более низкая верхняя граница дала следующий сигнал раньше. Главный вклад в итоговую разницу внесла переоценка WETH на остатках каждого шага (\(\DelayWidePrice\) USDC). При \(\DelayMiddle\) и \(\DelayMax\) блоках на этом отрезке узкий диапазон обошёл широкий в обычном варианте.
 
 При \(\tau=\TauB\) и задержке \(\StepBlocks\) блоков повторная проверка изменила PnL на \(\CheckPnlNarrowOrig\) USDC в первом тесте и на \(\CheckPnlNarrowVal\) USDC во втором. Во втором тесте около \(\CheckPricePct\%\) величины снижения соответствуют переоценке WETH, около \(\CheckCostsPct\%\) дополнительным прямым расходам. Вклады измерены по полным траекториям.
 \fi
 
-\sub{Покрытие заявки}
-{\small\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrr@{}}
-\toprule Резерв & Среднее, \% & Минимум, \% & Средний дефицит, USDC & Полностью \\
+\subsection{Покрытие заявки}
+\noindent\begin{minipage}{\linewidth}
+\captionof{table}{Независимые заявки на \(15\,000\) USDC при \(\tau=\TauB\) на первом отрезке. На втором отрезке было \(\CommonCountVal\) общих стрессовых события.}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrr@{}}
+\toprule Резерв & Сред., \% & Мин., \% & Дефицит\textsuperscript{*} & Полных \\
 \midrule
 \CoverageRows
 \bottomrule
-\end{tabular*}}
-\note{Табл. 3. Первый тест при \(\tau=\TauB\). Заявки по \(15\,000\) USDC на общих выходах вниз рассматриваются независимо. Во втором периоде таких событий всего \(\CommonCountVal\).}
+\end{tabular*}
+\par\footnotesize\noindent\textsuperscript{*} Среднее, в USDC.
+\end{minipage}
 
-\sub{Выводы}
+\section{Выводы}
+
 При базовой задержке перестройки улучшили результат относительно пассивного V3 равной ширины при резерве \(\Reserve\%\). На падающем отрезке просадка снизилась, на растущем выросла. Хранение WETH и USDC выиграло на росте, поскольку сохранило исходную экспозицию к WETH. Резерв обеспечил доступ к средствам ценой меньших начислений. Эффект ширины и повторной проверки зависел от срока исполнения и последовательности переносов.
 
 Исторический путь сделок фиксирован. Газ и проскальзывание расчётные, последовательное расходование резерва не моделируется. Выводы относятся к двум периодам одного рынка. В работе использован Codex. Переписка передаётся отдельно.
 
-\sub{Источники}
-{\small
-[1] Лекции курса по CLMM и Fractal. \quad
-[2] \href{https://app.uniswap.org/whitepaper-v3.pdf}{Adams et al. Uniswap v3 Core}, 2021.\par
-[3] \href{https://github.com/Uniswap/v3-core/tree/main/contracts/libraries}{Uniswap v3-core}, TickMath, SqrtPriceMath, SwapMath.\quad
-[4] Ethereum Mainnet, \href{https://etherscan.io/address/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8}{V3} и \href{https://etherscan.io/address/0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc}{V2}.\par
-[5] \href{https://github.com/Logarithm-Labs/fractal-defi/tree/5a2812054f9fba669c6c829f9d8b4b9ed7cc0586}{Fractal}, ревизия 5a28120.\quad
-[6] \href{https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.AFT.2023.25}{Fan et al. Strategic Liquidity Provision in Uniswap V3}, 2023.\par
-[7] \href{https://arxiv.org/abs/2505.15338v2}{Urusov et al. Dynamic Liquidity Provision in Decentralized Markets}, v2, 2026.\quad
-[8] \href{https://app.uniswap.org/whitepaper.pdf}{Adams et al. Uniswap v2 Core}, 2020.}
+\section*{Источники}
+{\footnotesize
+\begin{list}{}{\setlength{\leftmargin}{1.65em}\setlength{\labelwidth}{1.4em}\setlength{\labelsep}{0.25em}\setlength{\itemsep}{2pt}\setlength{\parsep}{0pt}\setlength{\topsep}{1pt}}
+\item[{[1]}] Лекции курса по CLMM и Fractal.
+\item[{[2]}] Adams et al. \href{https://app.uniswap.org/whitepaper-v3.pdf}{Uniswap v3 Core}. 2021.
+\item[{[3]}] \href{https://github.com/Uniswap/v3-core/tree/main/contracts/libraries}{Uniswap v3-core}. TickMath, SqrtPriceMath, SwapMath.
+\item[{[4]}] Ethereum Mainnet. Пулы \href{https://etherscan.io/address/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8}{V3} и \href{https://etherscan.io/address/0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc}{V2}.
+\item[{[5]}] \href{https://github.com/Logarithm-Labs/fractal-defi/tree/5a2812054f9fba669c6c829f9d8b4b9ed7cc0586}{Fractal}, ревизия 5a28120.
+\item[{[6]}] Fan et al. \href{https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.AFT.2023.25}{Strategic Liquidity Provision in Uniswap V3}. 2023.
+\item[{[7]}] Urusov et al. \href{https://arxiv.org/abs/2505.15338v2}{Dynamic Liquidity Provision in Decentralized Markets}. v2, 2026.
+\item[{[8]}] Adams et al. \href{https://app.uniswap.org/whitepaper.pdf}{Uniswap v2 Core}. 2020.
+\end{list}}
+\end{multicols}
 \end{document}
