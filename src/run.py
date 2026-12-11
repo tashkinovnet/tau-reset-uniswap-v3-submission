@@ -8,6 +8,7 @@ import zipfile
 import pandas as pd
 
 from config import CFG, OUT, UPSTREAM, data_dir, strategy_id
+from delays import delay_experiment, save_delay_analysis
 from market import load
 from metrics import coverage, coverage_summary, metrics, own_dates, passive_il, windows
 from strategies import lp_run, passive_benchmark
@@ -224,7 +225,7 @@ def compare(bars, economic, stress, chosen, sample):
 
 
 def sensitivity(test, economic, stress, chosen):
-    base_rows, fee_rows, capital_rows, delays, cost_parts = [], [], [], [], []
+    base_rows, fee_rows, capital_rows, cost_parts = [], [], [], []
     widths = sorted({economic, stress})
     _, orders = lp_run(test, stress)
     blocks = own_dates(orders)
@@ -249,20 +250,6 @@ def sensitivity(test, economic, stress, chosen):
                         tau=tau, reserve=reserve, fee_scale=fee, **metrics(path, orders)
                     )
                 )
-            for delay in CFG["execution_delays"]:
-                for recheck in (False, True):
-                    path, orders = lp_run(
-                        test, tau, reserve, delay=delay, recheck=recheck
-                    )
-                    delays.append(
-                        dict(
-                            tau=tau,
-                            reserve=reserve,
-                            delay=delay,
-                            recheck=recheck,
-                            **metrics(path, orders),
-                        )
-                    )
         for scale in CFG["gas_slippage_scales"]:
             for gas, slip in ((scale, 1.0), (1.0, scale)):
                 path, orders = lp_run(
@@ -300,7 +287,6 @@ def sensitivity(test, economic, stress, chosen):
     save("sensitivity.csv", base_rows)
     save("cost_components.csv", cost_parts)
     save("fee_sensitivity.csv", fee_rows)
-    save("delays.csv", delays)
     save("capital.csv", capital_rows)
 
 
@@ -352,6 +338,8 @@ def main():
         analytical_full_reserve=CFG["claim_usdc"] / CFG["initial_usdc"],
         source=source,
     )
+    widths = sorted({economic, stress})
+    delay_runs = [delay_experiment(test, widths, chosen, "original")]
     validation = None
     files_present = all(
         (data_dir(True) / name).is_file() for name in CFG["source_hashes"]
@@ -368,12 +356,16 @@ def main():
         )
         validation = compare(validation_bars, economic, stress, chosen, "validation")
         audit["validation"] = validation_audit
+        delay_runs.append(
+            delay_experiment(validation_bars, widths, chosen, "validation")
+        )
 
     (OUT / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
     from effects import generate_effects
     from report_tables import generate
 
     generate_effects(audit, main, validation)
+    save_delay_analysis(delay_runs)
 
     generate(
         audit, main[0], pd.DataFrame(calibration), validation[0] if validation else None

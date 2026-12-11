@@ -5,6 +5,35 @@ import pandas as pd
 from config import CFG, OUT, strategy_id
 
 
+LEDGER_FIELDS = (
+    "price_exposure",
+    "inventory_move",
+    "lp_fee",
+    "fee_revaluation",
+    "gas",
+    "swap_fee_paid",
+    "slippage_paid",
+)
+
+
+def ledger_delta(before, after):
+    """Разность счетов двух траекторий. Экономия даёт положительный вклад."""
+    parts = {
+        key: (after[key] - before[key]) * (-1 if key in LEDGER_FIELDS[-3:] else 1)
+        for key in LEDGER_FIELDS
+    }
+    total = after["equity"] - before["equity"]
+    error = total - sum(parts.values())
+    if abs(error) > 1e-6:
+        raise ArithmeticError("Разложение разницы итогового капитала не сошлось")
+    return dict(
+        **parts,
+        delta_pnl=total,
+        accounting_error=error,
+        direct_cost_contribution=sum(parts[key] for key in LEDGER_FIELDS[-3:]),
+    )
+
+
 def effects(audit, result):
     frame, paths, _ = result
     by = frame.set_index("strategy")
@@ -153,29 +182,12 @@ def effects(audit, result):
     for tau in widths:
         plain, check = [strategy_id(tau, selected, flag) for flag in (False, True)]
         no, yes = (portfolios.get_group(key).iloc[-1] for key in (plain, check))
-        parts = {
-            field: sign * (yes[field] - no[field])
-            for sign, fields in (
-                (1, ("price_exposure", "inventory_move", "lp_fee", "fee_revaluation")),
-                (-1, ("gas", "swap_fee_paid", "slippage_paid")),
-            )
-            for field in fields
-        }
-        total = yes.equity - no.equity
-        error = total - sum(parts.values())
-        if abs(error) > 1e-6:
-            raise ArithmeticError("Разложение разницы итогового капитала не сошлось")
         decomposition.append(
             dict(
                 sample=sample,
                 tau=tau,
                 reserve=selected,
-                **parts,
-                delta_pnl=total,
-                accounting_error=error,
-                direct_cost_contribution=sum(
-                    parts[k] for k in ("gas", "swap_fee_paid", "slippage_paid")
-                ),
+                **ledger_delta(no, yes),
                 **{
                     f"{kind}_{field}": int(by.loc[key, field])
                     for kind, key in (("plain", plain), ("check", check))

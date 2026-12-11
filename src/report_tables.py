@@ -264,7 +264,9 @@ def final_tables(audit, records, validation):
     path = OUT.parent / "README.md"
     content = path.read_text()
     content = replace_section(content, "comparison", readme)
-    content = replace_section(content, "revision", new_bases)
+    changelog = OUT.parent / "CHANGELOG.md"
+    changelog.write_text(replace_section(changelog.read_text(), "revision", new_bases))
+    content = execution_tables(content, audit, records, validation is not None)
     content = replace_section(
         content,
         "hypotheses",
@@ -369,3 +371,225 @@ def hypotheses(samples, widths, reserve, management, res, decomp):
         ]
         rows.append(md_row(h, method, *observations, conclusion))
     return rows
+
+
+def execution_tables(readme, audit, records, with_validation):
+    """Подставляем результаты задержки и заявки в статью и README."""
+    r = audit["chosen_reserve"]
+    full = audit["analytical_full_reserve"]
+    narrow, wide = sorted((audit["tau_stress"], audit["tau_economic"]))
+    compar = pd.read_csv(OUT / "delay_comparison.csv")
+    rows = compar[compar.reserve == r]
+    start = CFG["decision_every_blocks"]
+    middle = start * sorted(CFG["execution_delays"])[1]
+    comments = [
+        "| Период 2025 | τ | Задержка, блоки | Обычный PnL | PnL с проверкой | Изменение PnL | Перестройки обычн. / пров. | Отмены |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    tex_rows = []
+    for item in rows.itertuples():
+        label = "Фев–апр" if item.sample == "original" else "Апр–июль"
+        resets = f"{item.plain_resets} / {item.checked_resets}"
+        comments.append(
+            md_row(
+                label,
+                item.tau,
+                item.delay_blocks,
+                item.plain_pnl,
+                item.checked_pnl,
+                item.delta_pnl,
+                resets,
+                item.canceled,
+                digits=2,
+            )
+        )
+        tex_rows.append(
+            (
+                label,
+                item.tau,
+                item.delay_blocks,
+                num(item.plain_pnl, 2),
+                num(item.checked_pnl, 2),
+                num(item.delta_pnl, 2),
+                resets,
+                item.canceled,
+            )
+        )
+    table("DelayGrid", tex_rows)
+    by = records.set_index("strategy")
+    cov = []
+    for reserve in (0, r, full):
+        row = by.loc[strategy_id(audit["tau_stress"], reserve)]
+        covered = round(row.common_events * row.common_fully_covered_pct / 100)
+        cov.append(
+            (
+                reserve,
+                row.common_avg_coverage_pct,
+                row.common_min_coverage_pct,
+                row.common_avg_gap,
+                covered,
+                int(row.common_events),
+            )
+        )
+    table(
+        "Coverage",
+        (
+            (
+                rf"{100 * reserve:.0f}\%",
+                num(avg, 2),
+                num(low, 2),
+                num(gap),
+                f"{covered} / {count}",
+            )
+            for reserve, avg, low, gap, covered, count in cov
+        ),
+    )
+    macro = dict(
+        StepBlocks=start,
+        DelayMiddle=middle,
+        DelayMax=rows.delay_blocks.max(),
+        CoverZero=num(cov[0][1], 2),
+        CoverTarget=num(cov[1][1], 2),
+        CoverTargetMin=num(cov[1][2], 2),
+        CoverGap=num(cov[1][3]),
+        CoverFullCount=cov[2][4],
+        CoverZeroGap=num(cov[0][3]),
+    )
+    readme = replace_section(readme, "delays", comments)
+    cover_rows = [
+        "| Резерв | Среднее покрытие, % | Минимум, % | Средний дефицит, USDC | Полностью покрыто |",
+        "|---:|---:|---:|---:|---:|",
+    ]
+    cover_rows += [
+        md_row(
+            f"{reserve:.0%}",
+            avg,
+            low,
+            f"{gap:,.0f}".replace(",", " "),
+            f"{covered} / {count}",
+            digits=2,
+        )
+        for reserve, avg, low, gap, covered, count in cov
+    ]
+    readme = replace_section(readme, "coverage", cover_rows)
+    if with_validation:
+        deltas = pd.read_csv(OUT / "delay_attribution.csv")
+        data = deltas[(deltas["sample"] == "validation") & (deltas.reserve == r)]
+        wide_change = data[
+            (data.tau == wide)
+            & (data.comparison == "delay")
+            & (data.delay_blocks == middle)
+            & ~data.recheck
+        ].iloc[0]
+        narrow_check = data[
+            (data.tau == narrow)
+            & (data.comparison == "recheck")
+            & (data.delay_blocks == start)
+        ].iloc[0]
+        price_pct = 100 * narrow_check.price_exposure / narrow_check.delta_pnl
+        cost_pct = 100 * narrow_check.direct_cost_contribution / narrow_check.delta_pnl
+        validation = rows[rows["sample"] == "validation"].set_index(
+            ["tau", "delay_blocks"]
+        )
+        wide_short, wide_middle, narrow_middle = (
+            validation.loc[key]
+            for key in ((wide, start), (wide, middle), (narrow, middle))
+        )
+        episode = pd.read_csv(OUT / "delay_episode.csv")
+        left, right = (
+            episode[episode.delay_blocks == d].set_index("signal_block")
+            for d in (start, middle)
+        )
+        shared = left.index.intersection(right.index)
+        different = shared[
+            left.loc[shared, "new_upper"].ne(right.loc[shared, "new_upper"])
+        ]
+        if len(different):
+            a, b = (part.loc[different[0]] for part in (left, right))
+            macro.update(
+                DelaySignalTime=a.signal_time[11:19],
+                DelaySignalPrice=num(a.signal_price, 2),
+                DelaySignalDay=pd.Timestamp(a.signal_time).strftime("%d.%m.%Y"),
+                DelayOldLo=num(a.old_lower, 2),
+                DelayOldHi=num(a.old_upper, 2),
+                DelayExeShort=num(a.execution_price, 2),
+                DelayExeMiddle=num(b.execution_price, 2),
+                DelayUpperShort=num(a.new_upper, 2),
+                DelayUpperMiddle=num(b.new_upper, 2),
+            )
+            table(
+                "DelayEpisode",
+                (
+                    (
+                        item.delay_blocks,
+                        item.execution_time[11:19],
+                        num(item.execution_price, 2),
+                        num(item.weth_before, 4),
+                        num(item.usdc_before, 2),
+                        num(item.new_weth, 4),
+                        num(item.new_usdc, 2),
+                        num(item.new_lower, 2),
+                        num(item.new_upper, 2),
+                        num(item.equity_at_execution, 2),
+                    )
+                    for item in (a, b)
+                ),
+            )
+        macro.update(
+            DelayWideDelta=num(wide_change.delta_pnl, 2),
+            DelayWideDeltaRound=num(wide_change.delta_pnl),
+            DelayWidePrice=num(wide_change.price_exposure, 2),
+            DelayWideCosts=num(wide_change.direct_cost_contribution, 2),
+            DelayWideInventory=num(wide_change.inventory_move, 2),
+            DelayWideFees=num(wide_change.lp_fee, 2),
+            DelayWideFeeMark=num(wide_change.fee_revaluation, 2),
+            DelayWideGas=num(wide_change.gas, 2),
+            DelayWideSwap=num(wide_change.swap_fee_paid + wide_change.slippage_paid, 2),
+            DelayWideShortPnl=num(wide_short.plain_pnl, 2),
+            DelayWideMiddlePnl=num(wide_middle.plain_pnl, 2),
+            DelayNarrowMiddlePnl=num(narrow_middle.plain_pnl, 2),
+            DelayWideShortResets=wide_short.plain_resets,
+            DelayWideMiddleResets=wide_middle.plain_resets,
+            CheckPricePct=num(price_pct),
+            CheckCostsPct=num(cost_pct),
+        )
+        readme = replace_section(
+            readme,
+            "delay-components",
+            [
+                "| τ = 30, апрель–июль, без проверки | Вклад, USDC |",
+                "|---|---:|",
+                md_row("ΔPnL, 600 минус 300", wide_change.delta_pnl, digits=2),
+                md_row(
+                    "Переоценка WETH на остатках каждого шага",
+                    wide_change.price_exposure,
+                    digits=2,
+                ),
+                md_row("Изменение состава AMM", wide_change.inventory_move, digits=2),
+                md_row("Начисленные комиссии LP", wide_change.lp_fee, digits=2),
+                md_row(
+                    "Переоценка начисленных комиссий",
+                    wide_change.fee_revaluation,
+                    digits=2,
+                ),
+                md_row("Газ", wide_change.gas, digits=2),
+                md_row(
+                    "Комиссии собственных обменов и проскальзывание",
+                    wide_change.swap_fee_paid + wide_change.slippage_paid,
+                    digits=2,
+                ),
+            ],
+        )
+        readme = replace_section(
+            readme,
+            "check-components",
+            [
+                f"При τ = {narrow} и задержке {start} блоков на втором периоде "
+                f"переоценка WETH на остатках каждого шага составила около {price_pct:.0f}% "
+                f"от величины ухудшения PnL, а дополнительные прямые затраты — около {cost_pct:.0f}%."
+            ],
+        )
+    (OUT / "generated_execution.tex").write_text(
+        "".join(r"\newcommand{\%s}{%s}" % entry + "\n" for entry in macro.items())
+    )
+    return readme

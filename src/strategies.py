@@ -1,6 +1,7 @@
 """Оценка портфелей и исполнение поручений на сетке снимков Ethereum."""
 
 from math import sqrt
+from numbers import Integral
 
 import pandas as pd
 
@@ -53,11 +54,12 @@ def lp_run(
     gas_scale=None,
     slippage_scale=None,
     fee_scale=1.0,
-    delay=1,
+    delay=None,
     capital=None,
 ):
     """Позицию ведёт Fractal, комиссии начисляются по пересечённым интервалам."""
     capital = CFG["initial_usdc"] if capital is None else capital
+    delay = CFG["default_execution_delay"] if delay is None else delay
     fee_rate = CFG["swap_fee"]
     gas_scale = cost_scale if gas_scale is None else gas_scale
     slippage_scale = cost_scale if slippage_scale is None else slippage_scale
@@ -73,7 +75,13 @@ def lp_run(
             slippage_pct=slippage,
         )
     )
-    if not bars or not 0 <= reserve < 1 or capital * (1 - reserve) <= mint or delay < 1:
+    if (
+        not bars
+        or not 0 <= reserve < 1
+        or capital * (1 - reserve) <= mint
+        or not isinstance(delay, Integral)
+        or delay < 1
+    ):
         raise ValueError("Недопустимая выборка, доля резерва, капитал или задержка")
     trades = []
     lp.attach_execution_recorder(
