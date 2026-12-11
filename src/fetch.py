@@ -11,12 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "data" / "ethereum.csv.gz"
+from config import block_grid, data_dir
+
 V3 = "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
 V2 = "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc"
 MULTICALL = "0xca11bde05977b3631167028862be2a173976ca11"
-FIRST, LAST, STEP = 21600000, 22248000, 300
 CALLS = [
     (MULTICALL, "0f28c97d"),
     (V3, "3850c7bd"),
@@ -118,13 +117,16 @@ def main():
         "--cache", type=Path, help="directory for resumable batch files"
     )
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--validation", action="store_true")
     args = parser.parse_args()
+    out = data_dir(args.validation) / "ethereum.csv.gz"
+    out.parent.mkdir(parents=True, exist_ok=True)
     endpoints = args.rpc or [
+        "https://eth-mainnet.public.blastapi.io",
         "https://eth.drpc.org",
         "https://1rpc.io/eth",
-        "https://eth-mainnet.public.blastapi.io",
     ]
-    blocks = list(range(FIRST, LAST + 1, STEP))
+    blocks = list(block_grid(args.validation))
     if args.probe:
         print(dict(zip(HEADER, fetch_batch(blocks[:1], endpoints)[0])))
         return
@@ -134,17 +136,17 @@ def main():
         if args.cache is None:
             return fetch_batch(batch, endpoints)
         args.cache.mkdir(parents=True, exist_ok=True)
-        path = args.cache / f"{batch[0]}.json"
+        path = args.cache / f"{batch[0]}-{batch[-1]}.json"
         if path.exists():
             return json.loads(path.read_text())
         rows = fetch_batch(batch, endpoints)
         path.write_text(json.dumps(rows))
         return rows
 
-    with tempfile.NamedTemporaryFile(dir=OUT.parent, delete=False) as handle:
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as handle:
         tmp = Path(handle.name)
     with (
-        ThreadPoolExecutor(4) as pool,
+        ThreadPoolExecutor(6) as pool,
         tmp.open("wb") as target,
         gzip.GzipFile(filename="", mode="wb", fileobj=target, mtime=0) as compressed,
         io.TextIOWrapper(compressed, encoding="utf-8", newline="") as stream,
@@ -155,7 +157,7 @@ def main():
             writer.writerows(rows)
             if i % 40 == 0:
                 print(f"{i + 1}/{len(batches)} batches", flush=True)
-    tmp.replace(OUT)
+    tmp.replace(out)
 
 
 if __name__ == "__main__":

@@ -2,27 +2,22 @@
 
 import csv
 import gzip
-import json
+import hashlib
 import sys
 from dataclasses import dataclass
 from math import sqrt
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from fetch import FIRST, LAST, STEP
+from config import CFG, OUT, UPSTREAM, block_grid, data_dir
 
-ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM = ROOT / "vendor/fractal-defi-5a28120.zip"
 sys.path.insert(0, str(UPSTREAM))
-CFG = json.loads((ROOT / "protocol.json").read_text())
-OUT = ROOT / "results"
 Q96 = 2**96
 
 
-def ints(name):
-    with gzip.open(ROOT / "data" / name, "rt") as stream:
+def ints(path):
+    with gzip.open(path, "rt") as stream:
         return [{k: int(v) for k, v in row.items()} for row in csv.DictReader(stream)]
 
 
@@ -49,12 +44,32 @@ def fee_units(path, lo, hi):
     return usdc, weth
 
 
-def load():
-    snapshots = ints("ethereum.csv.gz")
-    swaps = ints("swaps.csv.gz")
-    assert [r["block"] for r in snapshots] == list(range(FIRST, LAST + 1, STEP))
+def price_from_x96(value):
+    """Цена WETH в USDC из корня контрактной котировки token1/token0."""
+    return (1e6 * Q96 / value) ** 2
+
+
+def price_from_tick(tick):
+    return 1e12 / 1.0001**tick
+
+
+def load(validation=False):
+    """Сверяем цены и полнодиапазонные начисления с состоянием контракта."""
+    folder = data_dir(validation)
+    hashes = {
+        name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        for name in CFG["source_hashes"]
+    }
+    expected = CFG.get("validation_hashes") if validation else CFG["source_hashes"]
+    if expected is not None and hashes != expected:
+        raise ValueError(f"Контрольные суммы {folder} отличаются от протокола")
+    snapshots = ints(folder / "ethereum.csv.gz")
+    swaps = ints(folder / "swaps.csv.gz")
+    grid = block_grid(validation)
+    assert [r["block"] for r in snapshots] == list(grid)
+    first, last = grid[0], grid[-1]
     keys = [(s["block"], s["log_index"]) for s in swaps]
-    assert keys == sorted(set(keys)) and FIRST < keys[0][0] <= keys[-1][0] <= LAST
+    assert keys == sorted(set(keys)) and first < keys[0][0] <= keys[-1][0] <= last
     ix = 0
     bars = []
     errors = [0.0, 0.0]
@@ -95,6 +110,7 @@ def load():
             totals[j] += exact
         prev = r
     audit = dict(
+        data_sha256=hashes,
         blocks=len(bars),
         swaps=ix,
         start=str(bars[0].time),
