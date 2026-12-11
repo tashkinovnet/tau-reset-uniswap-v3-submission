@@ -9,9 +9,10 @@
     90
   ],
   "reserve_fractions": [
-    0.0,
+    0,
     0.05,
     0.1,
+    0.15,
     0.2
   ],
   "claim_usdc": 15000,
@@ -22,5 +23,60 @@
   "slippage": 0.0005,
   "tick_spacing": 60,
   "decision_every_blocks": 300,
-  "min_train_down_signals": 3
+  "min_train_down_signals": 3,
+  "data_first_block": 21600000,
+  "data_last_block": 22248000,
+  "validation_last_block": 22896000,
+  "stress_thresholds": [
+    0,
+    1,
+    2,
+    3,
+    5
+  ],
+  "claim_grid": [
+    5000,
+    10000,
+    15000,
+    20000,
+    25000
+  ],
+  "capital_grid": [
+    10000,
+    25000,
+    50000,
+    100000
+  ],
+  "regime_days": 14,
+  "regime_threshold_pct": 5,
+  "execution_delays": [
+    1,
+    2,
+    3
+  ],
+  "hold_gas_usdc": 3,
+  "alternative_splits": [
+    21816000,
+    22032000
+  ],
+  "gas_slippage_scales": [
+    0.5,
+    1,
+    2
+  ],
+  "fee_scales": [
+    0,
+    0.9,
+    1
+  ],
+  "reference_tau": 90,
+  "high_liquidity_ratio": 0.05,
+  "source_hashes": {
+    "ethereum.csv.gz": "4c8d7196c70aa795c06df5a2bf248f5244d8e4ae5270127404b35eb843c09f9d",
+    "swaps.csv.gz": "816a3f70d1821977df6dcac9f1d3f30a797b92bc4992e3f95a0fdd2396245453"
+  },
+  "validation_hashes": {
+    "ethereum.csv.gz": "460749fcdf861dc84b5c17247bd8ea1e1e080d6db42855d4fa2bb32df801fad7",
+    "swaps.csv.gz": "7dc3ae2f73b76c2731aeb2c3c8b13445e5c8cae93250e3ee3ef462dfe24aa465"
+  }
 }
