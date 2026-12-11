@@ -280,6 +280,8 @@ def passive_benchmark(bars, tau, kind, *, reserve=0.0, capital=None):
                 price=bar.price,
                 equity=equity,
                 pre_action_cash=available,
+                principal_usdc=stable,
+                principal_weth=eth,
                 gas=gas,
                 turnover=spend,
                 resets=0,
