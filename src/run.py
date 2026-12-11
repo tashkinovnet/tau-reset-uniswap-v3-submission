@@ -1,15 +1,16 @@
 """Повторяем пример библиотеки, выбираем ширину и проверяем стратегию на новых данных."""
 
 import argparse
-import hashlib
+import gzip
 import json
 import zipfile
 
-import numpy as np
 import pandas as pd
 
-from market import CFG, OUT, ROOT, UPSTREAM, load
-from strategies import CAP, CLAIM, lp_run, passive_benchmark
+from config import CFG, OUT, UPSTREAM, data_dir, strategy_id
+from market import load
+from metrics import coverage, coverage_summary, metrics, own_dates, passive_il, windows
+from strategies import lp_run, passive_benchmark
 from fractal.core.base import Observation
 from fractal.core.entities import UniswapV3LPGlobalState
 from fractal.strategies.tau_reset_strategy import TauResetParams, TauResetStrategy
@@ -52,40 +53,237 @@ def upstream_reference():
     )
 
 
-def metrics(label, df, events=None):
-    eq = np.r_[CAP, df.equity.to_numpy()]
-    end = df.iloc[-1]
-    result = dict(
-        strategy=label,
-        final=end.equity,
-        pnl=end.equity - CAP,
-        return_pct=100 * (end.equity / CAP - 1),
-        mdd_pct=100 * (1 - eq / np.maximum.accumulate(eq)).max(),
-        fee=end.lp_fee,
-        gas=end.gas,
-        swap_cost=end.swap_cost,
-        turnover=end.turnover,
-        resets=end.resets,
-    )
-    if "share" in df:
-        result.update(
-            max_share_pct=100 * df.share.max(),
-            grid_in_range_pct=100 * df.in_range.mean(),
-        )
-    if events is not None:
-        result["down_events"] = len(events)
-        if len(events):
-            result.update(
-                avg_coverage_pct=100 * events.coverage.mean(),
-                fully_covered_pct=100 * (events.gap == 0).mean(),
-                avg_gap=events.gap.mean(),
-                max_gap=events.gap.max(),
-            )
-    return result
-
-
 def save(name, table):
     pd.DataFrame(table).to_csv(OUT / name, index=False, float_format="%.10f")
+
+
+def partition(bars, block):
+    index = next(i for i, bar in enumerate(bars) if bar.block == block)
+    return bars[: index + 1], bars[index:]
+
+
+def choose(calibration, min_down):
+    eligible = [r for r in calibration if r["own_down"] >= min_down]
+    return (
+        max(eligible, key=lambda r: (r["pnl"], -r["tau"]))["tau"] if eligible else None
+    )
+
+
+def calibrate(bars):
+    ranked = []
+    for tau in CFG["tau_candidates"]:
+        path, orders = lp_run(bars, tau)
+        ranked.append(dict(tau=tau, **metrics(path, orders)))
+    return ranked
+
+
+def compare(bars, economic, stress, chosen, sample):
+    capital = CFG["initial_usdc"]
+    claim = CFG["claim_usdc"]
+    rows, paths, all_orders, all_claims, period_rows, demand_rows = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    strategies = {}
+    widths = sorted({economic, stress})
+    for tau in widths:
+        for reserve in sorted({0.0, *CFG["reserve_fractions"]}):
+            key = strategy_id(tau, reserve)
+            strategies[key] = (tau, reserve, False, *lp_run(bars, tau, reserve))
+        key = strategy_id(tau, chosen, True)
+        strategies[key] = (tau, chosen, True, *lp_run(bars, tau, chosen, recheck=True))
+
+    for reserve in (0.0, chosen):
+        for kind in ("hold", "v2"):
+            portfolios = passive_benchmark(bars, stress, kind, reserve=reserve)
+            strategies[f"{kind}_r{reserve * 100:.8g}"] = (
+                None,
+                reserve,
+                False,
+                portfolios,
+                pd.DataFrame(),
+            )
+        key = strategy_id(stress, reserve, prefix="passive")
+        strategies[key] = (
+            stress,
+            reserve,
+            False,
+            *lp_run(bars, stress, reserve, passive=True),
+        )
+
+    for tau, reserve, mix, prefix in (
+        (CFG["reference_tau"], 0.0, False, "example"),
+        (stress, chosen, True, "mixed"),
+    ):
+        key = strategy_id(tau, reserve, prefix=prefix)
+        strategies[key] = (tau, reserve, False, *lp_run(bars, tau, reserve, mix=mix))
+
+    common_blocks = own_dates(strategies[strategy_id(stress, 0.0)][-1])
+    for key, (tau, reserve, recheck, path, orders) in strategies.items():
+        own = own_dates(orders)
+        common = coverage(path, common_blocks, claim)
+        own_claims = coverage(path, own, claim)
+        row = dict(
+            sample=sample,
+            strategy=key,
+            tau=tau,
+            reserve=reserve,
+            recheck=recheck,
+            **metrics(path, orders, capital),
+        )
+        row.update({f"common_{k}": v for k, v in coverage_summary(common).items()})
+        row.update({f"own_{k}": v for k, v in coverage_summary(own_claims).items()})
+        rows.append(row)
+        paths.append(path.assign(strategy=key))
+        if not orders.empty:
+            all_orders.append(orders.assign(strategy=key))
+        all_claims.extend(
+            [
+                common.assign(strategy=key, basis="common"),
+                own_claims.assign(strategy=key, basis="own"),
+            ]
+        )
+        period_rows.extend(
+            dict(sample=sample, strategy=key, **window) for window in windows(path)
+        )
+        demand_rows.extend(
+            dict(
+                sample=sample,
+                strategy=key,
+                claim=d,
+                **coverage_summary(coverage(path, common_blocks, d)),
+            )
+            for d in CFG["claim_grid"]
+        )
+
+    frame = pd.DataFrame(rows)
+    for base in ("hold", "v2", "passive"):
+        for r in (0.0, chosen):
+            base_key = (
+                f"{base}_r{r * 100:.8g}"
+                if base != "passive"
+                else strategy_id(stress, r, prefix=base)
+            )
+            earnings = frame.loc[frame.strategy == base_key, "pnl"].iloc[0]
+            match = frame.reserve == r
+            frame.loc[match, f"pnl_vs_{base}"] = frame.loc[match, "pnl"] - earnings
+
+    suffix = "" if sample == "original" else "_validation"
+    save(f"metrics{suffix}.csv", frame)
+    # Отдельные записи для каждой траектории, чтобы не хранить все пути в памяти читателя CSV.
+    path_df = pd.concat(paths, ignore_index=True)
+    if sample == "validation":
+        serialized = path_df.to_csv(index=False, float_format="%.10f").encode()
+        (OUT / "paths_validation.csv.gz").write_bytes(
+            gzip.compress(serialized, mtime=0)
+        )
+    else:
+        save("paths.csv", path_df)
+        save(
+            "windows.csv",
+            [
+                dict(strategy=key, **window)
+                for key, path in path_df.groupby("strategy")
+                for window in windows(path, days=7)
+            ],
+        )
+    save(
+        f"orders{suffix}.csv",
+        pd.concat(all_orders, ignore_index=True) if all_orders else [],
+    )
+    save(f"stress_events{suffix}.csv", pd.concat(all_claims, ignore_index=True))
+    save(f"regimes{suffix}.csv", period_rows)
+    save(f"claim_sensitivity{suffix}.csv", demand_rows)
+    save(
+        f"passive_il{suffix}.csv",
+        passive_il(strategies[strategy_id(stress, 0.0, prefix="passive")][-2]),
+    )
+    return frame, path_df, pd.DataFrame(period_rows)
+
+
+def sensitivity(test, economic, stress, chosen):
+    base_rows, fee_rows, capital_rows, delays, cost_parts = [], [], [], [], []
+    widths = sorted({economic, stress})
+    _, orders = lp_run(test, stress)
+    blocks = own_dates(orders)
+    for tau in CFG["tau_candidates"]:
+        for reserve in (0.0, chosen):
+            for cost in CFG["gas_slippage_scales"]:
+                path, orders = lp_run(test, tau, reserve, cost_scale=cost)
+                base_rows.append(
+                    dict(
+                        tau=tau,
+                        reserve=reserve,
+                        cost_scale=cost,
+                        **metrics(path, orders),
+                    )
+                )
+    for tau in widths:
+        for reserve in (0.0, chosen):
+            for fee in CFG["fee_scales"]:
+                path, orders = lp_run(test, tau, reserve, fee_scale=fee)
+                fee_rows.append(
+                    dict(
+                        tau=tau, reserve=reserve, fee_scale=fee, **metrics(path, orders)
+                    )
+                )
+            for delay in CFG["execution_delays"]:
+                for recheck in (False, True):
+                    path, orders = lp_run(
+                        test, tau, reserve, delay=delay, recheck=recheck
+                    )
+                    delays.append(
+                        dict(
+                            tau=tau,
+                            reserve=reserve,
+                            delay=delay,
+                            recheck=recheck,
+                            **metrics(path, orders),
+                        )
+                    )
+        for scale in CFG["gas_slippage_scales"]:
+            for gas, slip in ((scale, 1.0), (1.0, scale)):
+                path, orders = lp_run(
+                    test, tau, chosen, gas_scale=gas, slippage_scale=slip
+                )
+                cost_parts.append(
+                    dict(
+                        tau=tau,
+                        reserve=chosen,
+                        gas_scale=gas,
+                        slippage_scale=slip,
+                        **metrics(path, orders),
+                    )
+                )
+                if gas == slip == 1.0:
+                    break
+        for capital in CFG["capital_grid"]:
+            path, orders = lp_run(test, tau, chosen, capital=capital)
+            result = metrics(path, orders, capital)
+            for proportional in (False, True):
+                claim = CFG["claim_usdc"] * (
+                    capital / CFG["initial_usdc"] if proportional else 1
+                )
+                capital_rows.append(
+                    dict(
+                        tau=tau,
+                        capital=capital,
+                        reserve=chosen,
+                        proportional_claim=proportional,
+                        claim=claim,
+                        **result,
+                        **coverage_summary(coverage(path, blocks, claim)),
+                    )
+                )
+    save("sensitivity.csv", base_rows)
+    save("cost_components.csv", cost_parts)
+    save("fee_sensitivity.csv", fee_rows)
+    save("delays.csv", delays)
+    save("capital.csv", capital_rows)
 
 
 def main():
@@ -94,128 +292,75 @@ def main():
     args = parser.parse_args()
     OUT.mkdir(exist_ok=True)
     bars, audit = load()
-    cut = CFG["train_last_block"]
-    train = [b for b in bars if b.block <= cut]
-    test = [b for b in bars if b.block >= cut]
-    assert train[-1] is test[0]  # общая граничная цена, интервалы доходности разные
-    ref = upstream_reference()
-    calibration = []
-    for tau in CFG["tau_candidates"]:
-        trajectory, events = lp_run(train, tau)
-        calibration.append(dict(tau=tau, **metrics("tau", trajectory, events)))
-    eligible = [
-        r for r in calibration if r["down_events"] >= CFG["min_train_down_signals"]
-    ]
-    tau = max(eligible, key=lambda r: r["pnl"])["tau"]
-    reserves = CFG["reserve_fractions"]
-    chosen = min(r for r in reserves if r * CAP >= CLAIM * CFG["min_coverage"] - 1e-8)
+    train, test = partition(bars, CFG["train_last_block"])
+    calibration = calibrate(train)
+    economic = choose(calibration, 0)
+    stress = choose(calibration, CFG["min_train_down_signals"])
+    if stress is None:
+        raise ValueError("Ни одна ширина не соответствует порогу стрессовых событий")
+    r_min = CFG["claim_usdc"] * CFG["min_coverage"] / CFG["initial_usdc"]
+    chosen = min(r for r in CFG["reserve_fractions"] if r >= r_min - 1e-12)
+
+    cutoff_results = []
+    for split in [CFG["train_last_block"], *CFG["alternative_splits"]]:
+        early, late = partition(bars, split)
+        ranked = calibration if split == CFG["train_last_block"] else calibrate(early)
+        for threshold in CFG["stress_thresholds"]:
+            tau = choose(ranked, threshold)
+            record = {"split_block": split, "threshold": threshold, "tau": tau}
+            if tau is not None:
+                training = next(r for r in ranked if r["tau"] == tau)
+                path, orders = lp_run(late, tau)
+                record.update(
+                    train_pnl=training["pnl"],
+                    train_events=training["own_down"],
+                    test_pnl=metrics(path, orders)["pnl"],
+                )
+            cutoff_results.append(record)
     save("calibration.csv", calibration)
-    rows, paths, events_all = [], [], []
-    for name in ("hold", "v2"):
-        frame = passive_benchmark(test, tau, name)
-        rows.append(metrics(name, frame))
-        paths.append(frame.assign(strategy=name))
-    for name, r, options in (
-        [("v3_passive", 0, {"passive": True})]
-        + [(f"tau_{int(r * 100)}", r, {}) for r in reserves]
-        + [("mixed_10", chosen, {"mix": True}), ("source_tau90", 0, {})]
-    ):
-        frame, events = lp_run(
-            test, 90 if name == "source_tau90" else tau, r, **options
-        )
-        rows.append(metrics(name, frame, events))
-        paths.append(frame.assign(strategy=name))
-        if len(events):
-            events_all.append(events.assign(strategy=name))
-    all_paths = pd.concat(paths, ignore_index=True)
-    all_events = pd.concat(events_all, ignore_index=True)
-    save("metrics.csv", rows)
-    save("paths.csv", all_paths)
-    save("stress_events.csv", all_events)
-    robust = []
-    for width in CFG["tau_candidates"]:
-        for scale in (0.5, 1.0, 2.0):
-            for r in (0, chosen):
-                frame, events = lp_run(test, width, r, cost_scale=scale)
-                robust.append(
-                    dict(
-                        tau=width,
-                        cost_scale=scale,
-                        reserve=r,
-                        **metrics("tau", frame, events),
-                    )
-                )
-    save("sensitivity.csv", robust)
-    haircuts = []
-    for factor in (0.0, 0.9, 1.0):
-        for r in (0, chosen):
-            frame, events = lp_run(test, tau, r, fee_scale=factor)
-            haircuts.append(
-                dict(fee_scale=factor, reserve=r, **metrics("tau", frame, events))
-            )
-    save("fee_sensitivity.csv", haircuts)
-    # Для разбора отдельных недель переносим позиции через границы окон.
-    weeks = []
-    base = all_paths[all_paths.strategy == "tau_0"].reset_index(drop=True)
-    cash = all_paths[all_paths.strategy == "tau_10"].reset_index(drop=True)
-    for a in range(0, len(base) - 1, 168):
-        z = min(a + 168, len(base) - 1)
-
-        def change(frame, a=a, z=z):
-            return frame.iloc[z].equity - (frame.iloc[a].equity if a else CAP)
-
-        weeks.append(
-            dict(
-                start=base.iloc[a].time,
-                end=base.iloc[z].time,
-                eth_pct=100 * (base.iloc[z].price / base.iloc[a].price - 1),
-                pnl_0=change(base),
-                pnl_10=change(cash),
-                delta=change(cash) - change(base),
-            )
-        )
-    save("windows.csv", weeks)
-    # Считаем изменения капитала на двух половинах теста без повторного входа.
-    halves = []
-    for name, path in all_paths.groupby("strategy"):
-        mid = len(path) // 2
-        for period, a, z in [("I", 0, mid), ("II", mid, len(path) - 1)]:
-            start_nav = CAP if a == 0 else path.iloc[a].equity
-            halves.append(
-                dict(
-                    half=period,
-                    strategy=name,
-                    start=path.iloc[a].time,
-                    end=path.iloc[z].time,
-                    pnl=path.iloc[z].equity - start_nav,
-                    eth_return_pct=100 * (path.iloc[z].price / path.iloc[a].price - 1),
-                )
-            )
-    save("regimes.csv", halves)
+    save("thresholds.csv", cutoff_results)
+    main = compare(test, economic, stress, chosen, "original")
+    sensitivity(test, economic, stress, chosen)
+    source = upstream_reference()
     audit.update(
         train_end=str(train[-1].time),
         train_n=len(train),
         test_n=len(test),
         test_start_price=test[0].price,
         test_end_price=test[-1].price,
-        chosen_tau=tau,
+        tau_economic=economic,
+        tau_stress=stress,
         chosen_reserve=chosen,
-        source=ref,
-        data_sha256={
-            f.name: hashlib.sha256(f.read_bytes()).hexdigest()
-            for f in sorted((ROOT / "data").glob("*.gz"))
-        },
+        analytical_full_reserve=CFG["claim_usdc"] / CFG["initial_usdc"],
+        source=source,
     )
-    (OUT / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
-    print(
-        pd.DataFrame(rows)[["strategy", "pnl", "fee", "mdd_pct", "resets"]].to_string(
-            index=False
+    validation = None
+    files_present = all(
+        (data_dir(True) / name).is_file() for name in CFG["source_hashes"]
+    )
+    if CFG.get("validation_hashes") and not files_present:
+        raise FileNotFoundError(
+            "Исторический набор проверки указан в протоколе, но отсутствует"
         )
+    if files_present:
+        validation_bars, validation_audit = load(validation=True)
+        assert (
+            validation_bars[0].block == bars[-1].block
+            and validation_bars[0].price == bars[-1].price
+        )
+        validation = compare(validation_bars, economic, stress, chosen, "validation")
+        audit["validation"] = validation_audit
+
+    (OUT / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+    from report_tables import generate
+
+    generate(
+        audit, main[0], pd.DataFrame(calibration), validation[0] if validation else None
     )
     if not args.no_plots:
         from plots import plot_results
 
-        plot_results(all_paths, pd.DataFrame(rows), all_events, tau)
+        plot_results(audit, main, validation)
 
 
 if __name__ == "__main__":

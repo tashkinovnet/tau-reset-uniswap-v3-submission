@@ -1,5 +1,6 @@
 """Загружаем события Swap с исходными знаками сумм и состоянием пула."""
 
+import argparse
 import csv
 import gzip
 import io
@@ -8,14 +9,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import Request, urlopen
 
-from fetch import FIRST, LAST, ROOT, V3
+from config import block_grid, data_dir
+from fetch import V3
 
 TOPIC = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"
 RPC = [
     "https://ethereum.public.blockpi.network/v1/rpc/public",
     "https://rpc.flashbots.net",
 ]
-OUT = ROOT / "data" / "swaps.csv.gz"
 
 
 def signed(word):
@@ -72,8 +73,15 @@ def fetch(pair):
 
 
 def main():
-    chunks = [(i, min(i + 1799, LAST)) for i in range(FIRST + 1, LAST + 1, 1800)]
-    tmp = OUT.with_suffix(".partial")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--validation", action="store_true")
+    args = parser.parse_args()
+    grid = block_grid(args.validation)
+    first, last = grid[0], grid[-1]
+    out = data_dir(args.validation) / "swaps.csv.gz"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    chunks = [(i, min(i + 1799, last)) for i in range(first + 1, last + 1, 1800)]
+    tmp = out.with_suffix(".partial")
     with (
         ThreadPoolExecutor(4) as pool,
         tmp.open("wb") as target,
@@ -96,7 +104,7 @@ def main():
             writer.writerows(rows)
             if i % 60 == 0:
                 print(f"{i + 1}/{len(chunks)}", flush=True)
-    tmp.replace(OUT)
+    tmp.replace(out)
 
 
 if __name__ == "__main__":
