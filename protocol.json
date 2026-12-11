@@ -49,6 +49,7 @@
   ],
   "regime_days": 14,
   "regime_threshold_pct": 5,
+  "default_execution_delay": 1,
   "execution_delays": [
     1,
     2,
