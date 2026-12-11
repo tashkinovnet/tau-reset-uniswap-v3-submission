@@ -10,7 +10,7 @@ from math import sqrt
 import numpy as np
 import pandas as pd
 
-from config import CFG, OUT, UPSTREAM, block_grid, data_dir
+from config import CFG, UPSTREAM, block_grid, data_dir
 
 sys.path.insert(0, str(UPSTREAM))
 Q96 = 2**96

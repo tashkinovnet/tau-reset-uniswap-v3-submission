@@ -90,29 +90,39 @@ def compare(bars, economic, stress, chosen, sample):
     )
     strategies = {}
     widths = sorted({economic, stress})
+    reserves = sorted({0.0, *CFG["reserve_fractions"]})
+    empty_orders = pd.DataFrame()
     for tau in widths:
-        for reserve in sorted({0.0, *CFG["reserve_fractions"]}):
-            key = strategy_id(tau, reserve)
-            strategies[key] = (tau, reserve, False, *lp_run(bars, tau, reserve))
+        for reserve in reserves:
+            strategies[strategy_id(tau, reserve)] = (
+                tau,
+                reserve,
+                False,
+                *lp_run(bars, tau, reserve),
+            )
+            strategies[strategy_id(tau, reserve, prefix="passive")] = (
+                tau,
+                reserve,
+                False,
+                *lp_run(bars, tau, reserve, passive=True),
+            )
+            strategies[strategy_id(tau, reserve, prefix="hold")] = (
+                tau,
+                reserve,
+                False,
+                passive_benchmark(bars, tau, "hold", reserve=reserve),
+                empty_orders,
+            )
         key = strategy_id(tau, chosen, True)
         strategies[key] = (tau, chosen, True, *lp_run(bars, tau, chosen, recheck=True))
 
-    for reserve in (0.0, chosen):
-        for kind in ("hold", "v2"):
-            portfolios = passive_benchmark(bars, stress, kind, reserve=reserve)
-            strategies[f"{kind}_r{reserve * 100:.8g}"] = (
-                None,
-                reserve,
-                False,
-                portfolios,
-                pd.DataFrame(),
-            )
-        key = strategy_id(stress, reserve, prefix="passive")
-        strategies[key] = (
-            stress,
+    for reserve in reserves:
+        strategies[f"v2_r{reserve * 100:.8g}"] = (
+            None,
             reserve,
             False,
-            *lp_run(bars, stress, reserve, passive=True),
+            passive_benchmark(bars, stress, "v2", reserve=reserve),
+            empty_orders,
         )
 
     for tau, reserve, mix, prefix in (
@@ -123,10 +133,14 @@ def compare(bars, economic, stress, chosen, sample):
         strategies[key] = (tau, reserve, False, *lp_run(bars, tau, reserve, mix=mix))
 
     common_blocks = own_dates(strategies[strategy_id(stress, 0.0)][-1])
+    times = pd.DatetimeIndex([bar.time for bar in bars])
+    mondays = pd.date_range(times[0].ceil("D"), times[-1], freq="W-MON")
+    calendar_blocks = [bars[i].block for i in times.searchsorted(mondays)]
     for key, (tau, reserve, recheck, path, orders) in strategies.items():
         own = own_dates(orders)
         common = coverage(path, common_blocks, claim)
         own_claims = coverage(path, own, claim)
+        calendar = coverage(path, calendar_blocks, claim)
         row = dict(
             sample=sample,
             strategy=key,
@@ -137,6 +151,7 @@ def compare(bars, economic, stress, chosen, sample):
         )
         row.update({f"common_{k}": v for k, v in coverage_summary(common).items()})
         row.update({f"own_{k}": v for k, v in coverage_summary(own_claims).items()})
+        row.update({f"calendar_{k}": v for k, v in coverage_summary(calendar).items()})
         rows.append(row)
         paths.append(path.assign(strategy=key))
         if not orders.empty:
@@ -145,6 +160,7 @@ def compare(bars, economic, stress, chosen, sample):
             [
                 common.assign(strategy=key, basis="common"),
                 own_claims.assign(strategy=key, basis="own"),
+                calendar.assign(strategy=key, basis="calendar_monday"),
             ]
         )
         period_rows.extend(
@@ -161,16 +177,18 @@ def compare(bars, economic, stress, chosen, sample):
         )
 
     frame = pd.DataFrame(rows)
-    for base in ("hold", "v2", "passive"):
-        for r in (0.0, chosen):
-            base_key = (
-                f"{base}_r{r * 100:.8g}"
-                if base != "passive"
-                else strategy_id(stress, r, prefix=base)
-            )
-            earnings = frame.loc[frame.strategy == base_key, "pnl"].iloc[0]
-            match = frame.reserve == r
-            frame.loc[match, f"pnl_vs_{base}"] = frame.loc[match, "pnl"] - earnings
+    by_strategy = frame.set_index("strategy")
+    for row in frame.itertuples():
+        frame.loc[row.Index, "pnl_vs_v2"] = (
+            row.pnl - by_strategy.loc[f"v2_r{row.reserve * 100:.8g}", "pnl"]
+        )
+        if row.strategy.startswith("tau"):
+            for base in ("hold", "passive"):
+                benchmark = strategy_id(int(row.tau), row.reserve, prefix=base)
+                if benchmark in by_strategy.index:
+                    frame.loc[row.Index, f"pnl_vs_{base}"] = (
+                        row.pnl - by_strategy.loc[benchmark, "pnl"]
+                    )
 
     suffix = "" if sample == "original" else "_validation"
     save(f"metrics{suffix}.csv", frame)
@@ -352,7 +370,10 @@ def main():
         audit["validation"] = validation_audit
 
     (OUT / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+    from effects import generate_effects
     from report_tables import generate
+
+    generate_effects(audit, main, validation)
 
     generate(
         audit, main[0], pd.DataFrame(calibration), validation[0] if validation else None

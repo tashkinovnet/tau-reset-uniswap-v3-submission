@@ -27,13 +27,15 @@ def style(ax, ylabel, xlabel=None):
         ax.set_xlabel(xlabel, color=BLUE)
 
 
-def finish(fig, name):
+def finish(fig, name, *, png=False):
     fig.savefig(
         OUT / f"{name}.pdf",
         bbox_inches="tight",
         pad_inches=0.08,
         metadata={"CreationDate": None},
     )
+    if png:
+        fig.savefig(OUT / f"{name}.png", dpi=200, bbox_inches="tight", pad_inches=0.08)
     plt.close(fig)
 
 
@@ -54,7 +56,7 @@ def plot_results(audit, main, validation):
     lines = [
         (b, f"τ={stress}", TEAL),
         (a, f"τ={econ}", BLUE),
-        ("hold_" + tag, "Хранение", GREY),
+        (strategy_id(stress, r, prefix="hold"), "Хранение", GREY),
         ("v2_" + tag, "V2", ORANGE),
         (strategy_id(stress, r, prefix="passive"), "V3 пассивный", PURPLE),
     ]
@@ -171,3 +173,134 @@ def plot_results(audit, main, validation):
         style(ax, "Доходность за окно, %", "Начало окна, UTC")
         ax.legend(frameon=False, ncol=2)
         finish(fig, "regimes")
+
+    plot_effects(audit, main, validation)
+
+
+def plot_effects(audit, main, validation):
+    reserve = audit["chosen_reserve"]
+    widths = sorted({audit["tau_economic"], audit["tau_stress"]})
+    samples = [("original", "25.02–11.04", main)]
+    if validation is not None:
+        samples.append(("validation", "11.04–11.07", validation))
+    fig, axes = plt.subplots(
+        1,
+        len(samples),
+        figsize=(8.0, 2.6),
+        sharey=True,
+        squeeze=False,
+        layout="constrained",
+    )
+    colors = [TEAL, BLUE]
+    for ax, (_, title, (_, paths, _)) in zip(axes[0], samples):
+        for tau, color in zip(widths, colors):
+            for prefix, line, label in (
+                ("tau", "-", "активный"),
+                ("passive", "--", "пассивный"),
+            ):
+                path = paths[paths.strategy == strategy_id(tau, reserve, prefix=prefix)]
+                ax.plot(
+                    path.time,
+                    path.equity / 1000,
+                    line,
+                    color=color,
+                    label=f"τ={tau}, {label}",
+                    lw=1.1,
+                )
+        time_axis(ax)
+        style(ax, "Капитал, тыс. USDC" if ax == axes[0, 0] else "")
+        ax.set_title(title + " · 2025")
+    axes[0, 0].legend(frameon=False, loc="best", fontsize=7.4)
+    finish(fig, "matched_equity", png=True)
+
+    effects = pd.read_csv(OUT / "management_effects.csv")
+    effects = effects[effects.reserve == reserve]
+    fig, ax = plt.subplots(figsize=(6, 2.6), layout="constrained")
+    positions = range(len(samples))
+    for j, (tau, color) in enumerate(zip(widths, colors)):
+        values = effects[effects.tau == tau].set_index("sample").delta_pnl_reset
+        ax.bar(
+            [i + (j - 0.5) * 0.3 for i in positions],
+            [values[sample] / 1000 for sample, _, _ in samples],
+            width=0.28,
+            color=color,
+            label=f"τ={tau}",
+        )
+    ax.set_xticks(list(positions), [label for _, label, _ in samples])
+    style(ax, "Активный − пассивный, тыс. USDC")
+    ax.legend(frameon=False)
+    finish(fig, "management_pnl", png=True)
+
+    fig, axes = plt.subplots(
+        1, len(samples), figsize=(7.1, 2.5), squeeze=False, layout="constrained"
+    )
+    re = pd.read_csv(OUT / "reserve_effects.csv")
+    for ax, (sample, label, _) in zip(axes[0], samples):
+        for tau, color in zip(widths, colors):
+            data = re[(re["sample"] == sample) & (re.tau == tau)]
+            ax.plot(
+                data.reserve * 100,
+                data.delta_pnl / 1000,
+                color=color,
+                marker="o",
+                ms=3,
+                label=f"τ={tau}",
+            )
+        ax.axhline(0, color=GREY, lw=0.7)
+        ax.set_title(label)
+        style(ax, "ΔPnL к резерву 0%, тыс. USDC", "Резерв, %")
+    axes[0, 0].legend(frameon=False)
+    finish(fig, "reserve_effect", png=True)
+
+    data = pd.read_csv(OUT / "recheck_episode.csv")
+    tau = audit["tau_stress"]
+    fig, axes = plt.subplots(
+        1, len(samples), figsize=(7.8, 2.5), squeeze=False, layout="constrained"
+    )
+    for ax, (sample, label, (_, paths, _)) in zip(axes[0], samples):
+        decision = data[
+            (data["sample"] == sample)
+            & (data.action == "cancel")
+            & (data.stage == "first_decision")
+        ]
+        for flag, color, name in ((False, BLUE, "Всегда"), (True, TEAL, "Проверка")):
+            path = paths[paths.strategy == strategy_id(tau, reserve, flag)]
+            ax.plot(path.time, path.equity / 1000, color=color, label=name, lw=1.05)
+        if not decision.empty:
+            ax.axvline(
+                pd.Timestamp(decision.time.iat[0]),
+                color=ORANGE,
+                ls=":",
+                label="Первая отмена",
+            )
+        ax.set_title(label)
+        time_axis(ax)
+        style(ax, "Капитал, тыс. USDC")
+    axes[0, 0].legend(frameon=False, fontsize=8)
+    finish(fig, "recheck_paths", png=True)
+
+    decomp = pd.read_csv(OUT / "recheck_decomposition.csv")
+    data = decomp[decomp.tau == tau].set_index("sample")
+    fields = {
+        "price_exposure": "Экспозиция WETH",
+        "inventory_move": "Состав AMM",
+        "lp_fee": "Комиссии LP",
+        "fee_revaluation": "Курс начислений",
+        "direct_cost_contribution": "Газ и обмены",
+        "delta_pnl": "Чистый эффект",
+    }
+    fig, ax = plt.subplots(figsize=(6.3, 3.0), layout="constrained")
+    for j, (sample, label, _) in enumerate(samples):
+        ax.barh(
+            [i + (j - 0.5) * 0.34 for i in range(len(fields))],
+            [data.loc[sample, key] / 1000 for key in fields],
+            height=0.32,
+            color=colors[j],
+            label=label,
+        )
+    ax.set_yticks(range(len(fields)), fields.values())
+    ax.invert_yaxis()
+    ax.axvline(0, color=GREY, lw=0.65)
+    style(ax, "", "Вклад в ΔPnL, тыс. USDC")
+    ax.legend(frameon=False)
+    finish(fig, "recheck_attribution", png=True)

@@ -7,7 +7,7 @@ from unittest import TestCase, main
 import numpy as np
 import pandas as pd
 
-from config import CFG, OUT, data_dir, strategy_id
+from config import CFG, OUT, strategy_id
 from market import Q96, fee_units, load, price_from_tick, price_from_x96
 from metrics import coverage, metrics, own_dates, passive_il
 from run import calibrate, choose, partition, upstream_reference
@@ -256,6 +256,249 @@ class Historical(TestCase):
                 r.pnl, bytime.loc[r.end, "equity"] - bytime.loc[r.start, "equity"]
             )
         self.assertEqual(passive_il(p.iloc[:2]).il_pct.iloc[0], 0)
+
+
+class MatchedResults(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import json
+
+        cls.audit = json.loads((OUT / "audit.json").read_text())
+        cls.samples = {}
+        for sample, suffix, extension in (
+            ("original", "", ".csv"),
+            ("validation", "_validation", ".csv.gz"),
+        ):
+            if sample == "validation" and "validation" not in cls.audit:
+                continue
+            cls.samples[sample] = (
+                pd.read_csv(OUT / f"metrics{suffix}.csv").set_index("strategy"),
+                pd.read_csv(OUT / f"paths{suffix}{extension}", low_memory=False),
+                pd.read_csv(OUT / f"orders{suffix}.csv"),
+            )
+
+    def test_matched_entries_and_benchmarks(self):
+        for sample, (table, paths, _) in self.samples.items():
+            for tau in {self.audit["tau_economic"], self.audit["tau_stress"]}:
+                for r in CFG["reserve_fractions"]:
+                    with self.subTest(sample=sample, tau=tau, reserve=r):
+                        a, p, h = [
+                            strategy_id(tau, r, prefix=k)
+                            for k in ("tau", "passive", "hold")
+                        ]
+                        data = [
+                            paths[paths.strategy == key].reset_index(drop=True)
+                            for key in (a, p, h)
+                        ]
+                        for base in data[1:]:
+                            pd.testing.assert_frame_equal(
+                                data[0][["block", "time", "price"]],
+                                base[["block", "time", "price"]],
+                            )
+                        columns = [
+                            "lower",
+                            "upper",
+                            "principal_weth",
+                            "principal_usdc",
+                            "equity",
+                            "cash",
+                            "gas",
+                            "swap_cost",
+                            "share",
+                        ]
+                        pd.testing.assert_series_equal(
+                            data[0].loc[0, columns], data[1].loc[0, columns]
+                        )
+                        for entry in (d.iloc[0] for d in data):
+                            self.assertAlmostEqual(
+                                entry.equity + entry.gas + entry.swap_cost,
+                                CFG["initial_usdc"],
+                            )
+                        self.assertTrue(
+                            (data[1][["resets", "signals", "canceled"]] == 0)
+                            .all()
+                            .all()
+                        )
+                        hold = data[2].iloc[0]
+                        lp = data[0].iloc[0]
+                        # Сопоставляем пропорции до разных затрат на вход.
+                        self.assertAlmostEqual(
+                            hold.turnover / (CFG["initial_usdc"] * (1 - r) - hold.gas),
+                            lp.turnover / (CFG["initial_usdc"] * (1 - r) - lp.gas),
+                        )
+                        for base, key in (("hold", h), ("passive", p)):
+                            self.assertAlmostEqual(
+                                table.loc[a, f"pnl_vs_{base}"],
+                                table.loc[a, "pnl"] - table.loc[key, "pnl"],
+                            )
+                            check = strategy_id(tau, r, True)
+                            if check in table.index:
+                                self.assertAlmostEqual(
+                                    table.loc[check, f"pnl_vs_{base}"],
+                                    table.loc[check, "pnl"] - table.loc[key, "pnl"],
+                                )
+
+    def test_effects_and_decomposition(self):
+        pairs = pd.read_csv(OUT / "management_effects.csv").set_index(
+            ["sample", "tau", "reserve"]
+        )
+        factors = pd.read_csv(OUT / "factor_effects.csv")
+        for (sample, tau, r), effect in pairs.iterrows():
+            values = self.samples[sample][0]
+            a, p = [
+                values.loc[strategy_id(tau, r, prefix=k)] for k in ("tau", "passive")
+            ]
+            for field, column in (
+                ("delta_pnl_reset", "pnl"),
+                ("delta_mdd_pp", "mdd_pct"),
+                ("delta_fees", "fee"),
+                ("delta_costs", "total_cost"),
+            ):
+                self.assertAlmostEqual(effect[field], a[column] - p[column])
+        for row in factors.itertuples():
+            table = self.samples[row.sample][0]
+
+            def pnl(tau, r, prefix):
+                return table.loc[strategy_id(int(tau), r, prefix=prefix), "pnl"]
+
+            if row.rule == "width-by-management":
+                expected = (
+                    pairs.loc[(row.sample, row.tau, row.reserve), "delta_pnl_reset"]
+                    - pairs.loc[
+                        (row.sample, row.reference_tau, row.reserve), "delta_pnl_reset"
+                    ]
+                )
+            elif row.rule == "active-minus-passive":
+                expected = pnl(row.tau, row.reserve, "tau") - pnl(
+                    row.tau, row.reserve, "passive"
+                )
+            else:
+                prefix = row.rule.split("-")[-1]
+                width = row.rule.startswith("width")
+                expected = pnl(row.tau, row.reserve, prefix) - pnl(
+                    row.reference_tau if width else row.tau,
+                    row.reserve if width else 0,
+                    prefix,
+                )
+            self.assertAlmostEqual(row.delta_pnl, expected)
+        for row in pd.read_csv(OUT / "recheck_decomposition.csv").itertuples():
+            table = self.samples[row.sample][0]
+            ordinary, checked = [
+                table.loc[strategy_id(row.tau, row.reserve, f)] for f in (False, True)
+            ]
+            self.assertAlmostEqual(row.delta_pnl, checked.pnl - ordinary.pnl)
+            self.assertAlmostEqual(
+                row.delta_pnl,
+                row.price_exposure
+                + row.inventory_move
+                + row.lp_fee
+                + row.fee_revaluation
+                + row.gas
+                + row.swap_fee_paid
+                + row.slippage_paid,
+            )
+            self.assertAlmostEqual(
+                row.direct_cost_contribution, ordinary.total_cost - checked.total_cost
+            )
+
+    def test_order_and_cash_reconciliation(self):
+        for _, (table, paths, orders) in self.samples.items():
+            for key, path in paths.groupby("strategy"):
+                entry, end = path.iloc[0], path.iloc[-1]
+                self.assertTrue(
+                    np.allclose(
+                        path.swap_cost,
+                        path.swap_fee_paid + path.slippage_paid,
+                        atol=2e-8,
+                        rtol=0,
+                    )
+                )
+                row = table.loc[key]
+                part = orders[orders.strategy == key]
+                counts = part.action.value_counts()
+                self.assertEqual(row.signals, len(part))
+                for metric, action in (
+                    ("resets", "reset"),
+                    ("canceled", "cancel"),
+                    ("pending", "pending"),
+                ):
+                    self.assertEqual(row[metric], counts.get(action, 0))
+                if not pd.isna(entry.lower):
+                    explained = (
+                        path.price_exposure
+                        + path.inventory_move
+                        + path.lp_fee
+                        + path.fee_revaluation
+                    )
+                    self.assertTrue(
+                        np.allclose(
+                            explained - path.gas - path.swap_cost,
+                            path.equity - CFG["initial_usdc"],
+                            atol=1e-6,
+                            rtol=0,
+                        )
+                    )
+                self.assertAlmostEqual(row.pnl, end.equity - CFG["initial_usdc"])
+                settled = part[part.action != "pending"]
+                self.assertTrue(
+                    (
+                        (settled.execution_block - settled.signal_block)
+                        == CFG["decision_every_blocks"]
+                    ).all()
+                )
+                canceled = settled[settled.action == "cancel"]
+                self.assertTrue(
+                    (
+                        (canceled.execution_price >= canceled.old_lower)
+                        & (canceled.execution_price <= canceled.old_upper)
+                    ).all()
+                )
+                self.assertTrue(
+                    (canceled[["execution_trading_cost", "execution_gas"]] == 0)
+                    .all()
+                    .all()
+                )
+
+    def test_validation_prefix_through_first_cancel(self):
+        if "validation" not in self.samples:
+            self.skipTest("Дополнительная выборка отсутствует")
+        bars, _ = load(True)
+        r, tau = self.audit["chosen_reserve"], self.audit["tau_stress"]
+        path, orders = lp_run(bars, tau, r, recheck=True)
+        canceled = orders[orders.action == "cancel"].iloc[0]
+        n = next(
+            i + 1 for i, bar in enumerate(bars) if bar.block == canceled.execution_block
+        )
+        prefix, prefix_orders = lp_run(bars[:n], tau, r, recheck=True)
+        pd.testing.assert_frame_equal(prefix, path.iloc[:n])
+        self.assertEqual(prefix_orders.iloc[-1].action, "cancel")
+
+    def test_article_values_are_from_csv(self):
+        from report_tables import num
+
+        m = pd.read_csv(OUT / "management_effects.csv")
+        table = (OUT / "generated_management.tex").read_text()
+        readme = (OUT.parent / "README.md").read_text()
+        reserve = self.audit["chosen_reserve"]
+        for row in m[m.reserve == reserve].itertuples():
+            source, _, _ = self.samples[row.sample]
+            a, p = [
+                source.loc[strategy_id(row.tau, reserve, prefix=k)].pnl
+                for k in ("tau", "passive")
+            ]
+            cells = " & ".join(
+                (
+                    str(row.tau),
+                    num(p),
+                    num(a),
+                    num(row.delta_pnl_reset),
+                    num(row.delta_mdd_pp, 2),
+                    num(row.delta_fees),
+                    num(row.delta_costs),
+                )
+            )
+            self.assertIn(cells, table)
+            self.assertIn(f"{row.delta_mdd_pp:+.2f}".replace(".", ",").replace("-", "−"), readme)
 
 
 if __name__ == "__main__":
