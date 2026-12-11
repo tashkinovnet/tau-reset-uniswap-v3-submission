@@ -498,7 +498,198 @@ class MatchedResults(TestCase):
                 )
             )
             self.assertIn(cells, table)
-            self.assertIn(f"{row.delta_mdd_pp:+.2f}".replace(".", ",").replace("-", "−"), readme)
+            self.assertIn(
+                f"{row.delta_mdd_pp:+.2f}".replace(".", ",").replace("-", "−"), readme
+            )
+
+
+class ExecutionSensitivity(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import json
+
+        cls.audit = json.loads((OUT / "audit.json").read_text())
+        cls.reserve = cls.audit["chosen_reserve"]
+        cls.widths = {cls.audit["tau_stress"], cls.audit["tau_economic"]}
+        cls.stride = CFG["decision_every_blocks"]
+
+    def test_delay_grid_and_reference(self):
+        from itertools import product
+
+        for sample, suffix in (("original", ""), ("validation", "_validation")):
+            if sample == "validation" and "validation" not in self.audit:
+                continue
+            table = pd.read_csv(OUT / f"delays{suffix}.csv")
+            self.assertTrue((table["sample"] == sample).all())
+            grid = list(
+                product(
+                    self.widths,
+                    {0.0, self.reserve},
+                    CFG["execution_delays"],
+                    (False, True),
+                )
+            )
+            actual = list(
+                table[["tau", "reserve", "delay", "recheck"]].itertuples(
+                    index=False, name=None
+                )
+            )
+            self.assertCountEqual(actual, grid)
+            self.assertTrue((table.observation_blocks == self.stride).all())
+            self.assertTrue((table.delay_blocks == self.stride * table.delay).all())
+            self.assertTrue(
+                (
+                    table.end_block - table.start_block
+                    == self.stride * (table.observations - 1)
+                ).all()
+            )
+            self.assertTrue(
+                (table.signals == table.resets + table.canceled + table.pending).all()
+            )
+            stable = pd.read_csv(OUT / f"metrics{suffix}.csv").set_index("strategy")
+            for row in table[
+                table.delay == CFG["default_execution_delay"]
+            ].itertuples():
+                key = strategy_id(row.tau, row.reserve, row.recheck)
+                if key in stable.index:
+                    self.assertAlmostEqual(stable.loc[key, "pnl"], row.pnl)
+                    self.assertAlmostEqual(stable.loc[key, "mdd_pct"], row.mdd_pct)
+                else:
+                    self.assertAlmostEqual(row.final - CFG["initial_usdc"], row.pnl)
+                self.assertGreaterEqual(row.time_in_range_pct, 0)
+                self.assertLessEqual(row.time_in_range_pct, 100)
+
+    def test_delay_accounting_and_report(self):
+        from report_tables import num
+
+        delays = pd.concat(
+            [
+                pd.read_csv(OUT / f)
+                for f in ("delays.csv", "delays_validation.csv")
+                if (OUT / f).is_file()
+            ]
+        ).set_index(["sample", "tau", "reserve", "delay_blocks", "recheck"])
+        sums = pd.read_csv(OUT / "delay_attribution.csv")
+        for row in sums.itertuples():
+            before = (
+                row.sample,
+                row.tau,
+                row.reserve,
+                row.reference_blocks,
+                row.recheck if row.comparison == "delay" else False,
+            )
+            after = row.sample, row.tau, row.reserve, row.delay_blocks, row.recheck
+            base, changed = (delays.loc[key] for key in (before, after))
+            self.assertAlmostEqual(row.delta_pnl, changed.pnl - base.pnl)
+            self.assertAlmostEqual(
+                row.direct_cost_contribution, base.total_cost - changed.total_cost
+            )
+            self.assertAlmostEqual(
+                row.delta_pnl,
+                row.price_exposure
+                + row.inventory_move
+                + row.lp_fee
+                + row.fee_revaluation
+                + row.gas
+                + row.swap_fee_paid
+                + row.slippage_paid,
+            )
+        tex = (OUT / "generated_delaygrid.tex").read_text()
+        readme = (OUT.parent / "README.md").read_text()
+        pairs = pd.read_csv(OUT / "delay_comparison.csv")
+        for row in pairs[pairs.reserve == self.reserve].itertuples():
+            before = row.sample, row.tau, row.reserve, row.delay_blocks, False
+            after = row.sample, row.tau, row.reserve, row.delay_blocks, True
+            base, changed = (delays.loc[key] for key in (before, after))
+            for out, field in (
+                ("delta_pnl", "pnl"),
+                ("delta_fee", "fee"),
+                ("delta_cost", "total_cost"),
+                ("delta_mdd_pp", "mdd_pct"),
+                ("delta_resets", "resets"),
+            ):
+                self.assertAlmostEqual(getattr(row, out), changed[field] - base[field])
+            cells = " & ".join(
+                (
+                    str(row.tau),
+                    str(row.delay_blocks),
+                    num(row.plain_pnl, 2),
+                    num(row.checked_pnl, 2),
+                    num(row.delta_pnl, 2),
+                )
+            )
+            self.assertIn(cells, tex)
+            self.assertIn(f"| {row.tau} | {row.delay_blocks} |", readme)
+
+    def test_waiting_fees_cancel_and_pending(self):
+        bar = load()[0][0]
+        tau = self.audit["tau_stress"]
+        _, upper = bounds(bar.tick, tau)
+        prices = [bar.price, upper * 1.03, upper * 0.99, upper * 0.98]
+        bars = [bar]
+        for i in range(1, len(prices)):
+            price = prices[i]
+            tick = int(log(1e12 / price, 1.0001))
+            bars.append(
+                replace(
+                    bar,
+                    price=price,
+                    tick=tick,
+                    time=bar.time + pd.Timedelta(hours=i),
+                    block=bar.block + i * self.stride,
+                    path=np.sqrt(prices[i - 1 : i + 1]),
+                )
+            )
+        delay = 2
+        kept, checked = lp_run(bars, tau, self.reserve, delay=delay, recheck=True)
+        prefix, open_orders = lp_run(
+            bars[:-1], tau, self.reserve, delay=delay, recheck=True
+        )
+        plain, executed = lp_run(bars, tau, self.reserve, delay=delay)
+        self.assertEqual(list(open_orders.action), ["pending"])
+        self.assertEqual(metrics(prefix, open_orders)["pending"], 1)
+        pd.testing.assert_frame_equal(kept.iloc[:-1], prefix)
+        pd.testing.assert_frame_equal(plain.iloc[:-1], prefix)
+        self.assertEqual(list(checked.action), ["cancel"])
+        self.assertEqual(list(executed.action), ["reset"])
+        self.assertEqual(
+            checked.execution_block.iloc[0] - checked.signal_block.iloc[0],
+            delay * self.stride,
+        )
+        self.assertEqual(checked.execution_price.iloc[0], bars[3].price)
+        self.assertEqual(kept.lower.iloc[-1], kept.lower.iloc[0])
+        self.assertEqual(kept.gas.iloc[-1], kept.gas.iloc[0])
+        self.assertGreater(kept.lp_fee.iloc[2], kept.lp_fee.iloc[1])
+        self.assertAlmostEqual(plain.lp_fee.iloc[-1], kept.lp_fee.iloc[-1])
+        self.assertGreater(
+            executed.collect_weth.iloc[0] + executed.collect_usdc.iloc[0], 0
+        )
+        self.assertEqual(checked.collect_weth.iloc[0] + checked.collect_usdc.iloc[0], 0)
+
+    def test_report_coverage_matches_events(self):
+        from report_tables import render_rows, num
+
+        events = pd.read_csv(OUT / "stress_events.csv")
+        tau = self.audit["tau_stress"]
+        rendered = []
+        for reserve in (0, self.reserve, self.audit["analytical_full_reserve"]):
+            part = events[
+                (events.strategy == strategy_id(tau, reserve))
+                & (events.basis == "common")
+            ]
+            covered = int((part.gap == 0).sum())
+            rendered.append(
+                (
+                    rf"{100 * reserve:.0f}\%",
+                    num(part.coverage.mean() * 100, 2),
+                    num(part.coverage.min() * 100, 2),
+                    num(part.gap.mean()),
+                    f"{covered} / {len(part)}",
+                )
+            )
+        self.assertIn(
+            render_rows(rendered), (OUT / "generated_coverage.tex").read_text()
+        )
 
 
 if __name__ == "__main__":

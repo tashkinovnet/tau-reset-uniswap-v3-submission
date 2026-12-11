@@ -175,6 +175,7 @@ def plot_results(audit, main, validation):
         finish(fig, "regimes")
 
     plot_effects(audit, main, validation)
+    plot_execution_delays(audit, validation is not None)
 
 
 def plot_effects(audit, main, validation):
@@ -304,3 +305,41 @@ def plot_effects(audit, main, validation):
     style(ax, "", "Вклад в ΔPnL, тыс. USDC")
     ax.legend(frameon=False)
     finish(fig, "recheck_attribution", png=True)
+
+
+def plot_execution_delays(audit, with_validation):
+    specs = [("delays.csv", "25.02–11.04.2025")]
+    if with_validation:
+        specs.append(("delays_validation.csv", "11.04–11.07.2025"))
+    fig, axes = plt.subplots(
+        1,
+        len(specs),
+        figsize=(8.3, 3.7),
+        sharey=True,
+        squeeze=False,
+    )
+    labels = {False: "обычное исполнение", True: "проверка цены"}
+    widths = sorted({audit["tau_stress"], audit["tau_economic"]})
+    for i, (ax, (file, title)) in enumerate(zip(axes[0], specs)):
+        data = pd.read_csv(OUT / file)
+        data = data[data.reserve == audit["chosen_reserve"]]
+        for tau, color in zip(widths, (TEAL, BLUE)):
+            for flag, line, marker in ((False, "-", "o"), (True, "--", "s")):
+                selected = data[(data.tau == tau) & (data.recheck == flag)]
+                ax.plot(
+                    selected.delay_blocks,
+                    selected.pnl / 1000,
+                    line,
+                    marker=marker,
+                    ms=4,
+                    color=color,
+                    label=f"τ={tau}, {labels[flag]}",
+                )
+        ax.set_xticks(sorted(data.delay_blocks.unique()))
+        ax.set_title(title)
+        ax.axhline(0, lw=0.6, color=GREY)
+        style(ax, "PnL, тыс. USDC" if i == 0 else "", "Задержка, блоки")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", frameon=False, ncol=2)
+    fig.subplots_adjust(top=0.77, bottom=0.16, wspace=0.14)
+    finish(fig, "execution_delays", png=True)
